@@ -29,6 +29,7 @@
 //  Official Documentation: https://gameframex.doc.alianblank.com/
 // ==========================================================================================
 
+#if TOOLS
 using System;
 using System.Collections.Generic;
 using GameFrameX.Runtime;
@@ -187,3 +188,4 @@ namespace GameFrameX.Editor
         // }
     }
 }
+#endif
