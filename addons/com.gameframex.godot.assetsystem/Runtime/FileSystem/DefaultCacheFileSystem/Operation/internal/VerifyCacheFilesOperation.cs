@@ -98,15 +98,9 @@ namespace GameFrameX.AssetSystem
             {
                 var fileCount = _waitingList.Count;
 
-                // 设置同时验证的最大数
-                ThreadPool.GetMaxThreads(out var workerThreads, out var ioThreads);
-                AssetSystemLogger.Log($"Work threads : {workerThreads}, IO threads : {ioThreads}");
-                _verifyMaxNum = Math.Min(workerThreads, ioThreads);
+                // 单线程/Wasm 兼容：直接以并发上限 1 在主线程内联执行，避免依赖 ThreadPool
+                _verifyMaxNum = 1;
                 _verifyTotalCount = fileCount;
-                if (_verifyMaxNum < 1)
-                {
-                    _verifyMaxNum = 1;
-                }
 
                 _verifyingList = new List<CacheFileElement>(_verifyMaxNum);
                 _steps = ESteps.UpdateVerify;
@@ -166,7 +160,8 @@ namespace GameFrameX.AssetSystem
         [AssetSystemPreserve]
         private bool BeginVerifyFileWithThread(CacheFileElement element)
         {
-            return ThreadPool.QueueUserWorkItem(new WaitCallback(VerifyInThread), element);
+            VerifyInThread(element);
+            return true;
         }
 
         [AssetSystemPreserve]

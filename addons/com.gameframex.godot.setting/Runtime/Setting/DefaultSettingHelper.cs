@@ -92,16 +92,22 @@ namespace GameFrameX.Setting.Runtime
         {
             try
             {
-                if (!File.Exists(m_FilePath))
+                string virtualPath = "user://" + SettingFileName;
+                if (!Godot.FileAccess.FileExists(virtualPath))
                 {
                     return true;
                 }
 
-                using (FileStream fileStream = new FileStream(m_FilePath, FileMode.Open, System.IO.FileAccess.Read))
+                using var file = Godot.FileAccess.Open(virtualPath, Godot.FileAccess.ModeFlags.Read);
+                if (file == null)
                 {
-                    m_Serializer.Deserialize(fileStream);
                     return true;
                 }
+
+                byte[] bytes = file.GetBuffer((long)file.GetLength());
+                using var memoryStream = new MemoryStream(bytes, false);
+                m_Serializer.Deserialize(memoryStream);
+                return true;
             }
             catch (Exception exception)
             {
@@ -118,16 +124,21 @@ namespace GameFrameX.Setting.Runtime
         {
             try
             {
-                string directory = Path.GetDirectoryName(m_FilePath);
-                if (!string.IsNullOrEmpty(directory))
+                string virtualPath = "user://" + SettingFileName;
+                using var memoryStream = new MemoryStream();
+                if (!m_Serializer.Serialize(memoryStream, m_Settings))
                 {
-                    Directory.CreateDirectory(directory);
+                    return false;
                 }
 
-                using (FileStream fileStream = new FileStream(m_FilePath, FileMode.Create, System.IO.FileAccess.Write))
+                using var file = Godot.FileAccess.Open(virtualPath, Godot.FileAccess.ModeFlags.Write);
+                if (file == null)
                 {
-                    return m_Serializer.Serialize(fileStream, m_Settings);
+                    return false;
                 }
+
+                file.StoreBuffer(memoryStream.ToArray());
+                return true;
             }
             catch (Exception exception)
             {

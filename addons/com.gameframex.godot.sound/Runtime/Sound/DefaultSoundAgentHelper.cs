@@ -56,6 +56,8 @@ namespace GameFrameX.Sound.Runtime
     /// </remarks>
     public partial class DefaultSoundAgentHelper : SoundAgentHelperBase
     {
+        private const float SilentVolumeDb = -80f;
+
         private AudioStreamPlayer m_Player2D = null;
         private AudioStreamPlayer3D m_Player3D = null;
         private AudioStream m_Stream = null;
@@ -82,7 +84,7 @@ namespace GameFrameX.Sound.Runtime
         /// </summary>
         public override bool IsPlaying
         {
-            get { return m_Is3D ? m_Player3D.Playing : m_Player2D.Playing; }
+            get { return m_Is3D && m_Player3D != null ? m_Player3D.Playing : m_Player2D.Playing; }
         }
 
         /// <summary>
@@ -98,12 +100,12 @@ namespace GameFrameX.Sound.Runtime
         /// </summary>
         public override float Time
         {
-            get { return m_Is3D ? m_Player3D.GetPlaybackPosition() : m_Player2D.GetPlaybackPosition(); }
+            get { return m_Is3D && m_Player3D != null ? m_Player3D.GetPlaybackPosition() : m_Player2D.GetPlaybackPosition(); }
             set
             {
                 if (IsPlaying)
                 {
-                    if (m_Is3D)
+                    if (m_Is3D && m_Player3D != null)
                     {
                         m_Player3D.Play(value);
                     }
@@ -172,7 +174,10 @@ namespace GameFrameX.Sound.Runtime
             set
             {
                 m_Player2D.PitchScale = value;
-                m_Player3D.PitchScale = value;
+                if (m_Player3D != null)
+                {
+                    m_Player3D.PitchScale = value;
+                }
             }
         }
 
@@ -207,7 +212,10 @@ namespace GameFrameX.Sound.Runtime
             set
             {
                 m_MaxDistance = value;
-                m_Player3D.MaxDistance = value;
+                if (m_Player3D != null)
+                {
+                    m_Player3D.MaxDistance = value;
+                }
             }
         }
 
@@ -220,9 +228,12 @@ namespace GameFrameX.Sound.Runtime
             set
             {
                 m_DopplerLevel = value;
-                m_Player3D.DopplerTracking = value > 0f
-                    ? AudioStreamPlayer3D.DopplerTrackingEnum.IdleStep
-                    : AudioStreamPlayer3D.DopplerTrackingEnum.Disabled;
+                if (m_Player3D != null)
+                {
+                    m_Player3D.DopplerTracking = value > 0f
+                        ? AudioStreamPlayer3D.DopplerTrackingEnum.IdleStep
+                        : AudioStreamPlayer3D.DopplerTrackingEnum.Disabled;
+                }
             }
         }
 
@@ -255,7 +266,7 @@ namespace GameFrameX.Sound.Runtime
             if (fadeInSeconds > 0f)
             {
                 float targetVolumeDb = TargetVolumeDb();
-                SetVolumeDb(Mathf.LinearToDb(0f));
+                SetVolumeDb(SilentVolumeDb);
                 FadeVolumeTo(targetVolumeDb, fadeInSeconds, null);
             }
             else
@@ -274,7 +285,7 @@ namespace GameFrameX.Sound.Runtime
 
             if (fadeOutSeconds > 0f && IsInsideTree() && IsPlaying)
             {
-                FadeVolumeTo(Mathf.LinearToDb(0f), fadeOutSeconds, DoStop);
+                FadeVolumeTo(SilentVolumeDb, fadeOutSeconds, DoStop);
             }
             else
             {
@@ -293,7 +304,7 @@ namespace GameFrameX.Sound.Runtime
             m_VolumeWhenPause = m_Volume;
             if (fadeOutSeconds > 0f && IsInsideTree() && IsPlaying)
             {
-                FadeVolumeTo(Mathf.LinearToDb(0f), fadeOutSeconds, DoPause);
+                FadeVolumeTo(SilentVolumeDb, fadeOutSeconds, DoPause);
             }
             else
             {
@@ -318,7 +329,7 @@ namespace GameFrameX.Sound.Runtime
             if (fadeInSeconds > 0f)
             {
                 float targetVolumeDb = TargetVolumeDb();
-                SetVolumeDb(Mathf.LinearToDb(0f));
+                SetVolumeDb(SilentVolumeDb);
                 FadeVolumeTo(targetVolumeDb, fadeInSeconds, null);
             }
             else
@@ -340,10 +351,13 @@ namespace GameFrameX.Sound.Runtime
             m_PausedPosition = 0f;
             m_VolumeWhenPause = 0f;
             m_Player2D.Stop();
-            m_Player3D.Stop();
             m_Player2D.Stream = null;
-            m_Player3D.Stream = null;
-            m_Player3D.Position = Vector3.Zero;
+            if (m_Player3D != null)
+            {
+                m_Player3D.Stop();
+                m_Player3D.Stream = null;
+                m_Player3D.Position = Vector3.Zero;
+            }
             m_Stream = null;
             m_BindingEntityLogic = null;
         }
@@ -351,25 +365,28 @@ namespace GameFrameX.Sound.Runtime
         /// <summary>
         /// 设置声音资源。
         /// </summary>
-        /// <param name="soundAsset">声音资源（资源系统句柄 AssetHandle）。</param>
+        /// <param name="soundAsset">声音资源（AudioStream 或资源系统句柄 AssetHandle）。</param>
         /// <returns>是否设置声音资源成功。</returns>
         public override bool SetSoundAsset(object soundAsset)
         {
-            if (soundAsset is AssetHandle assetHandle)
+            AudioStream audioStream = soundAsset as AudioStream;
+            if (audioStream == null && soundAsset is AssetHandle assetHandle)
             {
-                AudioStream audioStream = assetHandle.GetAssetObject<AudioStream>();
-                if (audioStream == null)
-                {
-                    return false;
-                }
-
-                m_Stream = audioStream;
-                m_Player2D.Stream = audioStream;
-                m_Player3D.Stream = audioStream;
-                return true;
+                audioStream = assetHandle.GetAssetObject<AudioStream>();
             }
 
-            return false;
+            if (audioStream == null)
+            {
+                return false;
+            }
+
+            m_Stream = audioStream;
+            m_Player2D.Stream = audioStream;
+            if (m_Player3D != null)
+            {
+                m_Player3D.Stream = audioStream;
+            }
+            return true;
         }
 
         /// <summary>
@@ -402,7 +419,10 @@ namespace GameFrameX.Sound.Runtime
                 SwitchPlayer(true);
             }
 
-            m_Player3D.GlobalPosition = worldPosition;
+            if (m_Player3D != null)
+            {
+                m_Player3D.GlobalPosition = worldPosition;
+            }
         }
 
         public override void _Ready()
@@ -411,14 +431,19 @@ namespace GameFrameX.Sound.Runtime
             {
                 Name = "Player2D",
             };
-            m_Player3D = new AudioStreamPlayer3D
-            {
-                Name = "Player3D",
-            };
             AddChild(m_Player2D);
-            AddChild(m_Player3D);
             m_Player2D.Finished += OnPlaybackFinished;
-            m_Player3D.Finished += OnPlaybackFinished;
+
+            if (ClassDB.ClassExists("AudioStreamPlayer3D"))
+            {
+                m_Player3D = new AudioStreamPlayer3D
+                {
+                    Name = "Player3D",
+                };
+                AddChild(m_Player3D);
+                m_Player3D.Finished += OnPlaybackFinished;
+            }
+
             MaxDistance = m_MaxDistance;
             DopplerLevel = m_DopplerLevel;
             Pitch = Constant.DefaultPitch;
@@ -442,14 +467,14 @@ namespace GameFrameX.Sound.Runtime
         private void DoStop()
         {
             m_Player2D.Stop();
-            m_Player3D.Stop();
+            m_Player3D?.Stop();
         }
 
         private void DoPause()
         {
             m_IsPause = true;
-            m_PausedPosition = m_Is3D ? m_Player3D.GetPlaybackPosition() : m_Player2D.GetPlaybackPosition();
-            if (m_Is3D)
+            m_PausedPosition = m_Is3D && m_Player3D != null ? m_Player3D.GetPlaybackPosition() : m_Player2D.GetPlaybackPosition();
+            if (m_Is3D && m_Player3D != null)
             {
                 m_Player3D.Stop();
             }
@@ -465,22 +490,27 @@ namespace GameFrameX.Sound.Runtime
         /// <param name="want3D">是否使用 3D 播放器。</param>
         private void SwitchPlayer(bool want3D)
         {
+            if (want3D && m_Player3D == null)
+            {
+                want3D = false;
+            }
+
             if (want3D == m_Is3D)
             {
                 return;
             }
 
             bool wasPlaying = IsPlaying;
-            float position = m_Is3D ? m_Player3D.GetPlaybackPosition() : m_Player2D.GetPlaybackPosition();
-            float volumeDb = m_Is3D ? m_Player3D.VolumeDb : m_Player2D.VolumeDb;
-            float pitchScale = m_Is3D ? m_Player3D.PitchScale : m_Player2D.PitchScale;
+            float position = m_Is3D && m_Player3D != null ? m_Player3D.GetPlaybackPosition() : m_Player2D.GetPlaybackPosition();
+            float volumeDb = m_Is3D && m_Player3D != null ? m_Player3D.VolumeDb : m_Player2D.VolumeDb;
+            float pitchScale = m_Is3D && m_Player3D != null ? m_Player3D.PitchScale : m_Player2D.PitchScale;
             bool was3D = m_Is3D;
 
             m_Is3D = want3D;
             SyncPlayerState(volumeDb, pitchScale);
             if (wasPlaying)
             {
-                if (was3D)
+                if (was3D && m_Player3D != null)
                 {
                     m_Player3D.Stop();
                 }
@@ -499,7 +529,7 @@ namespace GameFrameX.Sound.Runtime
         /// <param name="position">播放起始位置。</param>
         private void PlayActive(float position)
         {
-            if (m_Is3D)
+            if (m_Is3D && m_Player3D != null)
             {
                 m_Player3D.Play(position);
             }
@@ -514,7 +544,7 @@ namespace GameFrameX.Sound.Runtime
         /// </summary>
         private void SyncPlayerState(float volumeDb, float pitchScale)
         {
-            if (m_Is3D)
+            if (m_Is3D && m_Player3D != null)
             {
                 m_Player3D.Stream = m_Stream;
                 m_Player3D.VolumeDb = volumeDb;
@@ -535,25 +565,35 @@ namespace GameFrameX.Sound.Runtime
 
         private float TargetVolumeDb()
         {
-            if (m_Mute || m_Volume <= 0f)
+            if (m_Mute || m_Volume <= 0.0001f)
             {
-                return Mathf.LinearToDb(0f);
+                return SilentVolumeDb;
             }
 
-            return Mathf.LinearToDb(m_Volume);
+            float db = Mathf.LinearToDb(m_Volume);
+            return float.IsNaN(db) || float.IsInfinity(db) ? SilentVolumeDb : Mathf.Clamp(db, SilentVolumeDb, 24f);
         }
 
         private void SetVolumeDb(float volumeDb)
         {
-            m_Player2D.VolumeDb = volumeDb;
-            m_Player3D.VolumeDb = volumeDb;
+            float safeDb = float.IsNaN(volumeDb) || float.IsInfinity(volumeDb)
+                ? SilentVolumeDb
+                : Mathf.Clamp(volumeDb, SilentVolumeDb, 24f);
+            m_Player2D.VolumeDb = safeDb;
+            if (m_Player3D != null)
+            {
+                m_Player3D.VolumeDb = safeDb;
+            }
         }
 
         private void ApplyPan()
         {
             // Unity panStereo(-1..1) 与 Godot panning_strength(0..3) 语义不同，取绝对值近似。
             // Godot 的非位置播放器 AudioStreamPlayer 无声相属性，仅 3D 播放器支持。
-            m_Player3D.PanningStrength = Mathf.Clamp(Mathf.Abs(m_PanStereo), 0f, 3f);
+            if (m_Player3D != null)
+            {
+                m_Player3D.PanningStrength = Mathf.Clamp(Mathf.Abs(m_PanStereo), 0f, 3f);
+            }
         }
 
         /// <summary>
@@ -572,9 +612,11 @@ namespace GameFrameX.Sound.Runtime
                 return;
             }
 
-            float startVolumeDb = m_Is3D ? m_Player3D.VolumeDb : m_Player2D.VolumeDb;
+            float rawStart = m_Is3D && m_Player3D != null ? m_Player3D.VolumeDb : m_Player2D.VolumeDb;
+            float startVolumeDb = float.IsNaN(rawStart) || float.IsInfinity(rawStart) ? SilentVolumeDb : Mathf.Clamp(rawStart, SilentVolumeDb, 24f);
+            float safeTargetDb = float.IsNaN(targetVolumeDb) || float.IsInfinity(targetVolumeDb) ? SilentVolumeDb : Mathf.Clamp(targetVolumeDb, SilentVolumeDb, 24f);
             m_CurrentTween = CreateTween();
-            m_CurrentTween.TweenMethod(Callable.From<float>(volumeDb => SetVolumeDb(volumeDb)), startVolumeDb, targetVolumeDb, duration);
+            m_CurrentTween.TweenMethod(Callable.From<float>(volumeDb => SetVolumeDb(volumeDb)), startVolumeDb, safeTargetDb, duration);
             if (onFinished != null)
             {
                 m_CurrentTween.TweenCallback(Callable.From(onFinished));
@@ -617,6 +659,11 @@ namespace GameFrameX.Sound.Runtime
         /// </summary>
         private void UpdateAgentPosition()
         {
+            if (m_Player3D == null)
+            {
+                return;
+            }
+
             if (m_BindingEntityLogic.Available)
             {
                 Node cachedTransform = m_BindingEntityLogic.CachedTransform;

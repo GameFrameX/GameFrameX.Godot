@@ -116,7 +116,8 @@ namespace GameFrameX.AssetSystem
         [AssetSystemPreserve]
         private bool BeginVerifyFileWithThread(TempFileElement element)
         {
-            return ThreadPool.QueueUserWorkItem(new WaitCallback(VerifyInThread), element);
+            VerifyInThread(element);
+            return true;
         }
 
         [AssetSystemPreserve]
