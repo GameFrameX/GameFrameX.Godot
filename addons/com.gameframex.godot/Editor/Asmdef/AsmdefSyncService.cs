@@ -1,4 +1,5 @@
-// 说明：纯 BCL 逻辑，不包 #if TOOLS，供单元测试触达（同 AsmdefModel.cs）。
+#if TOOLS
+// 说明：纯 BCL 逻辑，供编辑器与单元测试触达。
 // asmdef 文件发现与时间源通过构造函数注入：编辑器侧注入 AsmdefPathUtility.FindAllAsmdefFiles，
 // 单元测试注入 lambda 与可控时钟，避免依赖 Godot native API。
 using System;
@@ -281,3 +282,4 @@ namespace GameFrameX.Editor.Asmdef
         }
     }
 }
+#endif
