@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading.Tasks;
 using GameFrameX.Network.Runtime;
 using GameFrameX.Runtime;
+using Godot;
 
 namespace GameFrameX.Web.Runtime
 {
@@ -15,7 +16,7 @@ namespace GameFrameX.Web.Runtime
     /// </summary>
     public partial class WebManager : GameFrameworkModule, IWebManager
     {
-        private static readonly HttpClient HttpClient = new HttpClient();
+        private static readonly System.Net.Http.HttpClient HttpClient = new System.Net.Http.HttpClient();
         // 用于构建URL的StringBuilder
         private readonly StringBuilder m_StringBuilder = new StringBuilder(256);
 
@@ -207,6 +208,17 @@ namespace GameFrameX.Web.Runtime
 
             try
             {
+                if (OS.HasFeature("web"))
+                {
+                    var bodyBytes = await SendGodotWebRequestAsync(webJsonData);
+                    string content = Encoding.UTF8.GetString(bodyBytes);
+#if ENABLE_GAMEFRAMEX_WEB_RECEIVE_LOG
+                    Log.Debug($"Web Response: {webJsonData.URL} \n Content: {content}");
+#endif
+                    webJsonData.UniTaskCompletionStringSource.SetResult(new WebStringResult(webJsonData.UserData, content));
+                    return;
+                }
+
                 using var request = new HttpRequestMessage(webJsonData.IsGet ? HttpMethod.Get : HttpMethod.Post, webJsonData.URL);
                 if (webJsonData.Form != null && webJsonData.Form.Count > 0)
                 {
@@ -279,6 +291,13 @@ namespace GameFrameX.Web.Runtime
 
             try
             {
+                if (OS.HasFeature("web"))
+                {
+                    var resultData = await SendGodotWebRequestAsync(webJsonData);
+                    webJsonData.UniTaskCompletionBytesSource.SetResult(new WebBufferResult(webJsonData.UserData, resultData));
+                    return;
+                }
+
                 using var request = new HttpRequestMessage(webJsonData.IsGet ? HttpMethod.Get : HttpMethod.Post, webJsonData.URL);
                 if (webJsonData.Header != null && webJsonData.Header.Count > 0)
                 {
@@ -337,6 +356,89 @@ namespace GameFrameX.Web.Runtime
             finally
             {
                 m_SendingNormalList.Remove(webJsonData);
+            }
+        }
+
+        private async Task<byte[]> SendGodotWebRequestAsync(WebJsonData webJsonData)
+        {
+            var sceneTree = Engine.GetMainLoop() as SceneTree;
+            if (sceneTree == null || sceneTree.Root == null)
+            {
+                throw new InvalidOperationException("Godot SceneTree is not ready for Web HttpRequest.");
+            }
+
+            var httpRequest = new HttpRequest
+            {
+                Name = "GameFrameXWebHttpRequest",
+                Timeout = Math.Max(1.0, m_Timeout),
+            };
+
+            var tcs = new TaskCompletionSource<byte[]>();
+            void OnCompleted(long result, long responseCode, string[] headers, byte[] body)
+            {
+                if (tcs.Task.IsCompleted)
+                {
+                    return;
+                }
+
+                var reqResult = (HttpRequest.Result)result;
+                if (reqResult == HttpRequest.Result.Timeout)
+                {
+                    tcs.TrySetException(new TimeoutException($"Web request timeout: {webJsonData.URL}"));
+                    return;
+                }
+
+                if (reqResult != HttpRequest.Result.Success)
+                {
+                    tcs.TrySetException(new IOException($"Web request failed: {reqResult} (code={responseCode})"));
+                    return;
+                }
+
+                if (responseCode < 200 || responseCode >= 300)
+                {
+                    tcs.TrySetException(new HttpRequestException($"HTTP {responseCode} for {webJsonData.URL}"));
+                    return;
+                }
+
+                tcs.TrySetResult(body ?? Array.Empty<byte>());
+            }
+
+            httpRequest.RequestCompleted += OnCompleted;
+            sceneTree.Root.AddChild(httpRequest);
+            try
+            {
+                var headerList = new List<string>();
+                if (webJsonData.Header != null)
+                {
+                    foreach (var kv in webJsonData.Header)
+                    {
+                        headerList.Add($"{kv.Key}: {kv.Value}");
+                    }
+                }
+
+                string requestBody = string.Empty;
+                if (!webJsonData.IsGet && webJsonData.Form != null && webJsonData.Form.Count > 0)
+                {
+                    requestBody = GameFrameX.Runtime.Utility.Json.ToJson(webJsonData.Form);
+                    headerList.Add($"Content-Type: {JsonContentType}");
+                }
+
+                var method = webJsonData.IsGet ? Godot.HttpClient.Method.Get : Godot.HttpClient.Method.Post;
+                var err = httpRequest.Request(webJsonData.URL, headerList.ToArray(), method, requestBody);
+                if (err != Error.Ok)
+                {
+                    throw new IOException($"HttpRequest.Request failed: {err}");
+                }
+
+                return await tcs.Task;
+            }
+            finally
+            {
+                httpRequest.RequestCompleted -= OnCompleted;
+                if (GodotObject.IsInstanceValid(httpRequest))
+                {
+                    httpRequest.QueueFree();
+                }
             }
         }
 

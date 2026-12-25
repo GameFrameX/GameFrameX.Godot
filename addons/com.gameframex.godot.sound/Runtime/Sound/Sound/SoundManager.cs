@@ -493,6 +493,20 @@ namespace GameFrameX.Sound.Runtime
             }
 
             m_SoundsBeingLoaded.Add(newSerialId);
+
+            // 直接 Godot 资源路径优先通过 ResourceLoader 加载（兼容基础 PCK 与动态挂载子包 PCK）。
+            if (!string.IsNullOrWhiteSpace(soundAssetName) &&
+                (soundAssetName.StartsWith("res://", StringComparison.OrdinalIgnoreCase) || soundAssetName.StartsWith("user://", StringComparison.OrdinalIgnoreCase)) &&
+                ResourceLoader.Exists(soundAssetName))
+            {
+                var directStream = ResourceLoader.Load<AudioStream>(soundAssetName);
+                if (directStream != null)
+                {
+                    LoadAssetSuccessCallback(soundAssetName, directStream, 0L, PlaySoundInfo.Create(newSerialId, soundGroup, playSoundParams, userData));
+                    return newSerialId;
+                }
+            }
+
             AssetHandle assetOperationHandle;
             try
             {

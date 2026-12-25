@@ -114,14 +114,9 @@ namespace GameFrameX.Runtime
 
         internal static void RegisterAssembly(System.Reflection.Assembly assembly, bool announce)
         {
-            // Reflection.Emit 的 AssemblyBuilder 尚未定义类型即触发 AssemblyLoad，且会污染程序集粒度去重集；
-            // 直接忽略（不标记已注册），待真实 LoadFrom/Load 完成时再注册。
-            if (assembly is System.Reflection.Emit.AssemblyBuilder)
-            {
-                return;
-            }
-
-            if (assembly == null)
+            // 动态程序集（如 Reflection.Emit）尚未定义完整类型即触发 AssemblyLoad，且会污染程序集粒度去重集；
+            // 使用 Assembly.IsDynamic 判定以避免直接依赖 System.Reflection.Emit.AssemblyBuilder。
+            if (assembly == null || assembly.IsDynamic)
             {
                 return;
             }
