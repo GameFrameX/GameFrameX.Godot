@@ -348,7 +348,7 @@ namespace GameFrameX.Runtime
 
             foreach (var diagnostic in s_LastPlan.Diagnostics)
             {
-                GD.PushWarning(Utility.Text.Format("GameFrameX auto runtime: {0}", diagnostic));
+                GD.Print(Utility.Text.Format("GameFrameX auto runtime: {0}", diagnostic));
             }
         }
     }

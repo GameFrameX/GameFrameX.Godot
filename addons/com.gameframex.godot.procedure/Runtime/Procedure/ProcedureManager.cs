@@ -64,6 +64,14 @@ namespace GameFrameX.Procedure.Runtime
         }
 
         /// <summary>
+        /// 获取流程管理器是否已完成初始化。
+        /// </summary>
+        public bool IsInitialized
+        {
+            get { return m_ProcedureFsm != null; }
+        }
+
+        /// <summary>
         /// 获取当前流程。
         /// </summary>
         public ProcedureBase CurrentProcedure
@@ -243,6 +251,12 @@ namespace GameFrameX.Procedure.Runtime
             if (procedures.Length <= 0)
             {
                 throw new GameFrameworkException("Procedures is invalid.");
+            }
+
+            if (m_FsmManager == null)
+            {
+                m_FsmManager = GameFrameworkEntry.GetModule<IFsmManager>();
+                GameFrameworkGuard.NotNull(m_FsmManager, nameof(m_FsmManager));
             }
 
             m_ProcedureFsm = m_FsmManager.CreateFsm(this, procedures);
