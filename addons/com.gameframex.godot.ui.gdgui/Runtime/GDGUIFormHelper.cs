@@ -38,6 +38,11 @@ namespace GameFrameX.UI.GDGUI.Runtime
                 return node;
             }
 
+            if (uiFormAsset is Node existingNode)
+            {
+                return existingNode;
+            }
+
             Log.Error("UI form asset is not a PackedScene.");
             return null;
         }
@@ -83,7 +88,11 @@ namespace GameFrameX.UI.GDGUI.Runtime
                 return null;
             }
 
-            helperNode.AddChild(uiFormNode);
+            var attachParent = (uiForm.UIGroup?.Helper as GDGUIUIGroupHelper)?.Container ?? helperNode;
+            if (uiFormNode.GetParent() == null)
+            {
+                attachParent.AddChild(uiFormNode);
+            }
             if (uiFormNode is Control control)
             {
                 control.MakeFullScreen();
@@ -102,7 +111,7 @@ namespace GameFrameX.UI.GDGUI.Runtime
         /// <param name="uiFormAssetName">界面资源名。</param>
         public override void ReleaseUIForm(object uiFormAsset, object uiFormInstance, object assetHandle, string uiFormAssetPath, string uiFormAssetName)
         {
-            if (uiFormInstance is Node node && node.IsInsideTree())
+            if (uiFormInstance is Node node && GodotObject.IsInstanceValid(node))
             {
                 node.QueueFree();
             }

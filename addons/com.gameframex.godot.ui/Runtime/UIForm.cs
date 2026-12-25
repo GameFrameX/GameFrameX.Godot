@@ -548,7 +548,7 @@ namespace GameFrameX.UI.Runtime
         /// </summary>
         /// <param name="uiGroupDepth">界面组深度。</param>
         /// <param name="depthInUIGroup">界面在界面组中的深度。</param>
-        public void OnDepthChanged(int uiGroupDepth, int depthInUIGroup)
+        public virtual void OnDepthChanged(int uiGroupDepth, int depthInUIGroup)
         {
             m_DepthInUIGroup = depthInUIGroup;
         }

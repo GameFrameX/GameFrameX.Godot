@@ -100,6 +100,23 @@ namespace GameFrameX.UI.GDGUI.Runtime
                 return Task.FromResult(LoadAssetSuccessCallback(assetPath, packedScene, 1f, openUIFormInfo));
             }
 
+            // 纯代码驱动 GDGUI 界面兜底：无对应 .tscn 时直接按类型实例化。
+            if (typeof(GDGUI).IsAssignableFrom(uiFormType) && !uiFormType.IsAbstract)
+            {
+                try
+                {
+                    var codeForm = Activator.CreateInstance(uiFormType);
+                    if (codeForm != null)
+                    {
+                        return Task.FromResult(LoadAssetSuccessCallback(assetPath, codeForm, 0f, openUIFormInfo));
+                    }
+                }
+                catch (Exception exception)
+                {
+                    return Task.FromResult(LoadAssetFailureCallback(assetPath, $"Code-driven GDGUI instantiate failed for '{uiFormType.FullName}': {exception.Message}", openUIFormInfo));
+                }
+            }
+
             return Task.FromResult(LoadAssetFailureCallback(assetPath, $"PackedScene load failed for path: {assetPath}", openUIFormInfo));
         }
 
@@ -269,7 +286,7 @@ namespace GameFrameX.UI.GDGUI.Runtime
             foreach (var path in EnumeratePackedScenePathCandidates(assetPath))
             {
                 var normalizedPath = NormalizeToResourcePath(path);
-                if (normalizedPath == null || !ResourceLoader.Exists(normalizedPath))
+                if (normalizedPath == null || !ResourceLoader.Exists(normalizedPath, "PackedScene"))
                 {
                     continue;
                 }
@@ -282,6 +299,11 @@ namespace GameFrameX.UI.GDGUI.Runtime
             // This keeps runtime package loading resilient when path mapping changes.
             var sceneName = Path.GetFileName(assetPath.Replace('\\', '/'));
             if (string.IsNullOrWhiteSpace(sceneName))
+            {
+                return null;
+            }
+
+            if (!global::GameFrameX.AssetSystem.AssetSystem.Initialized)
             {
                 return null;
             }

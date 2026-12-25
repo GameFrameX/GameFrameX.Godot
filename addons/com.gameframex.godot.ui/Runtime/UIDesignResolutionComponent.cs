@@ -66,8 +66,8 @@ namespace GameFrameX.UI.Runtime
 
 		[Export] private UIScaleMode m_ScaleMode = UIScaleMode.ScaleWithScreenSize;
 		[Export] private UIScreenMatchMode m_ScreenMatchMode = UIScreenMatchMode.MatchWidthOrHeight;
-		[Export] private int m_DesignWidth = 1920;
-		[Export] private int m_DesignHeight = 1080;
+		[Export] private int m_DesignWidth = 0;
+		[Export] private int m_DesignHeight = 0;
 		[Export(PropertyHint.Range, "0,1")]
 		private float m_MatchWidthOrHeight = 0.5f;
 		[Export] private float m_ConstantScaleFactor = 1f;
@@ -75,6 +75,7 @@ namespace GameFrameX.UI.Runtime
 		[Export] private float m_FallbackScreenDPI = 96f;
 		[Export] private float m_DefaultSpriteDPI = 96f;
 		[Export] private bool m_IgnoreOrientation = false;
+		private bool m_ScreenMatchModeExplicitlySet = false;
 
 		/// <summary>
 		/// 分辨率（Viewport 尺寸）变化回调，随 Viewport 的 size_changed 信号触发。
@@ -96,24 +97,28 @@ namespace GameFrameX.UI.Runtime
 		public UIScreenMatchMode ScreenMatchMode
 		{
 			get { return m_ScreenMatchMode; }
-			set { m_ScreenMatchMode = value; }
+			set
+			{
+				m_ScreenMatchMode = value;
+				m_ScreenMatchModeExplicitlySet = true;
+			}
 		}
 
 		/// <summary>
-		/// 获取或设置设计分辨率宽度。
+		/// 获取或设置设计分辨率宽度（未显式配置时自动读取 project.godot 的 display/window/size/viewport_width，缺省回退 1920）。
 		/// </summary>
 		public int DesignWidth
 		{
-			get { return Mathf.Max(1, m_DesignWidth); }
+			get { return m_DesignWidth > 0 ? m_DesignWidth : ResolveProjectViewportDimension("display/window/size/viewport_width", 1920); }
 			set { m_DesignWidth = Mathf.Max(1, value); }
 		}
 
 		/// <summary>
-		/// 获取或设置设计分辨率高度。
+		/// 获取或设置设计分辨率高度（未显式配置时自动读取 project.godot 的 display/window/size/viewport_height，缺省回退 1080）。
 		/// </summary>
 		public int DesignHeight
 		{
-			get { return Mathf.Max(1, m_DesignHeight); }
+			get { return m_DesignHeight > 0 ? m_DesignHeight : ResolveProjectViewportDimension("display/window/size/viewport_height", 1080); }
 			set { m_DesignHeight = Mathf.Max(1, value); }
 		}
 
@@ -206,7 +211,7 @@ namespace GameFrameX.UI.Runtime
 				{
 					window.ContentScaleMode = Window.ContentScaleModeEnum.CanvasItems;
 					window.ContentScaleSize = new Vector2I(DesignWidth, DesignHeight);
-					window.ContentScaleAspect = ToContentScaleAspect(m_ScreenMatchMode);
+					window.ContentScaleAspect = ResolveContentScaleAspect();
 					break;
 				}
 				case UIScaleMode.ConstantPhysicalSize:
@@ -232,6 +237,59 @@ namespace GameFrameX.UI.Runtime
 				viewport.SizeChanged -= OnViewportSizeChanged;
 			}
 			base._ExitTree();
+		}
+
+		private Window.ContentScaleAspectEnum ResolveContentScaleAspect()
+		{
+			if (m_ScreenMatchModeExplicitlySet || m_DesignWidth > 0 || m_DesignHeight > 0)
+			{
+				return ToContentScaleAspect(m_ScreenMatchMode);
+			}
+
+			if (ProjectSettings.HasSetting("display/window/stretch/aspect"))
+			{
+				var configured = ProjectSettings.GetSetting("display/window/stretch/aspect").AsString();
+				if (string.Equals(configured, "keep_width", StringComparison.OrdinalIgnoreCase))
+				{
+					return Window.ContentScaleAspectEnum.KeepWidth;
+				}
+
+				if (string.Equals(configured, "keep_height", StringComparison.OrdinalIgnoreCase))
+				{
+					return Window.ContentScaleAspectEnum.KeepHeight;
+				}
+
+				if (string.Equals(configured, "keep", StringComparison.OrdinalIgnoreCase))
+				{
+					return Window.ContentScaleAspectEnum.Keep;
+				}
+
+				if (string.Equals(configured, "ignore", StringComparison.OrdinalIgnoreCase))
+				{
+					return Window.ContentScaleAspectEnum.Ignore;
+				}
+
+				if (string.Equals(configured, "expand", StringComparison.OrdinalIgnoreCase))
+				{
+					return Window.ContentScaleAspectEnum.Expand;
+				}
+			}
+
+			return ToContentScaleAspect(m_ScreenMatchMode);
+		}
+
+		private static int ResolveProjectViewportDimension(string settingPath, int fallback)
+		{
+			if (ProjectSettings.HasSetting(settingPath))
+			{
+				var value = ProjectSettings.GetSetting(settingPath).AsInt32();
+				if (value > 0)
+				{
+					return value;
+				}
+			}
+
+			return fallback;
 		}
 
 		private static Window.ContentScaleAspectEnum ToContentScaleAspect(UIScreenMatchMode matchMode)

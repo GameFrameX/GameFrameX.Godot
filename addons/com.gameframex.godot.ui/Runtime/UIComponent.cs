@@ -670,8 +670,19 @@ namespace GameFrameX.UI.Runtime
                 }
             }
 
-            rootNode = new Node();
-            rootNode.Name = rootNodeName;
+            if (string.Equals(rootNodeName, GDGUIRootNodeName, StringComparison.Ordinal))
+            {
+                rootNode = new CanvasLayer
+                {
+                    Name = rootNodeName,
+                    Layer = 10,
+                };
+            }
+            else
+            {
+                rootNode = new Node();
+                rootNode.Name = rootNodeName;
+            }
             rootParent.AddChild(rootNode);
             return rootNode;
         }

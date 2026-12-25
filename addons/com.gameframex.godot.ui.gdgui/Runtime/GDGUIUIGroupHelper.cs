@@ -12,6 +12,14 @@ namespace GameFrameX.UI.GDGUI.Runtime
         private Control m_Container;
 
         /// <summary>
+        /// 获取该界面组的实际 Control 容器节点（用于保持 CanvasItem 锚点与 ZIndex 继承链）。
+        /// </summary>
+        public Control Container
+        {
+            get { return m_Container; }
+        }
+
+        /// <summary>
         /// 获取界面组深度。
         /// </summary>
         public override int Depth
@@ -21,7 +29,7 @@ namespace GameFrameX.UI.GDGUI.Runtime
         }
 
         /// <summary>
-        /// 设置界面组深度。
+        /// 设置界面组深度（GameFrameX 约定 Depth 越小越靠前，映射到 Godot ZIndex 取反并按升序重排兄弟节点以保证渲染与输入命中一致）。
         /// </summary>
         /// <param name="depth">界面组深度。</param>
         public override void SetDepth(int depth)
@@ -29,8 +37,37 @@ namespace GameFrameX.UI.GDGUI.Runtime
             m_Depth = depth;
             if (m_Container != null)
             {
-                m_Container.ZIndex = depth;
+                // 每组预留 10 个 ZIndex 槽位供组内多窗体叠放，且取反对齐 Godot ZIndex 越大越靠前语义。
+                m_Container.ZIndex = -depth * 10;
+                ReorderSiblingByZIndex(m_Container);
             }
+        }
+
+        private static void ReorderSiblingByZIndex(Control target)
+        {
+            var parent = target.GetParent();
+            if (parent == null)
+            {
+                return;
+            }
+
+            var targetIndex = 0;
+            var childCount = parent.GetChildCount();
+            for (var i = 0; i < childCount; i++)
+            {
+                var child = parent.GetChild(i);
+                if (ReferenceEquals(child, target))
+                {
+                    continue;
+                }
+
+                if (child is CanvasItem canvas && canvas.ZIndex <= target.ZIndex)
+                {
+                    targetIndex++;
+                }
+            }
+
+            parent.MoveChild(target, targetIndex);
         }
 
         /// <summary>
