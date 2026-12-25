@@ -57,6 +57,24 @@ namespace GameFrameX.UI.GDGUI.Runtime
         }
 
         /// <summary>
+        /// 界面深度改变时同步 GDGUI 渲染层级与兄弟输入顺序。
+        /// </summary>
+        /// <param name="uiGroupDepth">界面组深度。</param>
+        /// <param name="depthInUIGroup">界面在界面组中的深度。</param>
+        public override void OnDepthChanged(int uiGroupDepth, int depthInUIGroup)
+        {
+            base.OnDepthChanged(uiGroupDepth, depthInUIGroup);
+            ZIndex = depthInUIGroup;
+            var parent = GetParent();
+            if (parent != null)
+            {
+                var childCount = parent.GetChildCount();
+                var targetIndex = Math.Clamp(depthInUIGroup, 0, Math.Max(0, childCount - 1));
+                parent.MoveChild(this, targetIndex);
+            }
+        }
+
+        /// <summary>
         /// 设置界面全屏。
         /// </summary>
         protected internal override void MakeFullScreen()
