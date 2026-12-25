@@ -36,6 +36,11 @@ namespace GameFrameX.AssetSystem
                     return await ReadLocalTextAsync(localFilePath, cancellationToken);
                 }
 
+                if (OS.HasFeature("web"))
+                {
+                    return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: true, cancellationToken);
+                }
+
                 using var request = new HttpRequestMessage(HttpMethod.Get, BuildRequestURL(requestURL, appendTimeTicks));
                 using var linkedCts = CreateTimeoutToken(timeout, cancellationToken);
                 using var response = await s_HttpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, linkedCts.Token);
@@ -83,6 +88,11 @@ namespace GameFrameX.AssetSystem
                 if (TryResolveLocalFilePath(requestURL, out var localFilePath))
                 {
                     return await ReadLocalDataAsync(localFilePath, cancellationToken);
+                }
+
+                if (OS.HasFeature("web"))
+                {
+                    return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: false, cancellationToken);
                 }
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, BuildRequestURL(requestURL, appendTimeTicks));
@@ -196,6 +206,97 @@ namespace GameFrameX.AssetSystem
                 StatusCode = 404,
                 Error = $"local file not found: {localFilePath}",
             };
+        }
+
+        private static async Task<HttpResponse> SendGodotHttpRequestAsync(string url, int timeout, bool expectText, CancellationToken cancellationToken)
+        {
+            var sceneTree = Engine.GetMainLoop() as SceneTree;
+            if (sceneTree == null || sceneTree.Root == null)
+            {
+                return new HttpResponse
+                {
+                    Success = false,
+                    Error = "Godot SceneTree is not ready for HttpRequest.",
+                };
+            }
+
+            var httpRequest = new HttpRequest
+            {
+                Name = "AssetSystemHttpRequest",
+                Timeout = timeout > 0 ? timeout : 30,
+            };
+
+            var tcs = new TaskCompletionSource<HttpResponse>();
+            void OnCompleted(long result, long responseCode, string[] headers, byte[] body)
+            {
+                if (tcs.Task.IsCompleted)
+                {
+                    return;
+                }
+
+                var reqResult = (HttpRequest.Result)result;
+                if (reqResult != HttpRequest.Result.Success)
+                {
+                    tcs.TrySetResult(new HttpResponse
+                    {
+                        Success = false,
+                        StatusCode = responseCode,
+                        Error = $"HttpRequest failed: {reqResult} (code={responseCode})",
+                    });
+                    return;
+                }
+
+                var ok = responseCode >= 200 && responseCode < 300;
+                var payload = body ?? Array.Empty<byte>();
+                tcs.TrySetResult(new HttpResponse
+                {
+                    Success = ok,
+                    StatusCode = responseCode,
+                    Text = expectText ? Encoding.UTF8.GetString(payload) : null,
+                    Data = expectText ? null : payload,
+                    Error = ok ? null : $"HTTP {responseCode}",
+                });
+            }
+
+            httpRequest.RequestCompleted += OnCompleted;
+            sceneTree.Root.AddChild(httpRequest);
+
+            CancellationTokenRegistration cancelReg = default;
+            try
+            {
+                if (cancellationToken.CanBeCanceled)
+                {
+                    cancelReg = cancellationToken.Register(() => tcs.TrySetResult(new HttpResponse
+                    {
+                        Success = false,
+                        Error = "request canceled.",
+                    }));
+                }
+
+                var requestHeaders = expectText
+                    ? Array.Empty<string>()
+                    : new[] { "Accept: application/octet-stream" };
+                var err = httpRequest.Request(url, requestHeaders, Godot.HttpClient.Method.Get);
+                if (err != Error.Ok)
+                {
+                    return new HttpResponse
+                    {
+                        Success = false,
+                        Error = $"HttpRequest.Request failed: {err}",
+                    };
+                }
+
+                return await tcs.Task;
+            }
+            finally
+            {
+                cancelReg.Dispose();
+                httpRequest.RequestCompleted -= OnCompleted;
+                if (GodotObject.IsInstanceValid(httpRequest))
+                {
+                    httpRequest.QueueFree();
+                }
+            }
         }
 
         private static CancellationTokenSource CreateTimeoutToken(int timeout, CancellationToken cancellationToken)

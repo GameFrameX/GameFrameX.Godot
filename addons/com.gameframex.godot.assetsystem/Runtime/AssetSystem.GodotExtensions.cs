@@ -384,12 +384,23 @@ namespace GameFrameX.AssetSystem
         [AssetSystemPreserve]
         private static Resource TryLoadMountedGodotResource(string resourcePath, Type assetType)
         {
-            if (string.IsNullOrWhiteSpace(resourcePath) || ResourceLoader.Exists(resourcePath) == false)
+            var typeHint = GetGodotTypeHint(assetType);
+            if (string.IsNullOrWhiteSpace(resourcePath) || ResourceLoader.Exists(resourcePath, typeHint) == false)
             {
                 return null;
             }
 
-            var resource = ResourceLoader.Load(resourcePath, GetGodotTypeHint(assetType));
+            if (assetType != null && typeof(PackedScene).IsAssignableFrom(assetType))
+            {
+                var ext = Path.GetExtension(resourcePath);
+                if (!string.Equals(ext, ".tscn", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(ext, ".scn", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
+
+            var resource = ResourceLoader.Load(resourcePath, typeHint);
             if (resource == null)
             {
                 return null;
@@ -553,13 +564,13 @@ namespace GameFrameX.AssetSystem
                 return false;
             }
 
-            if (File.Exists(physicalPath) == false)
+            if (!File.Exists(physicalPath) && !Godot.FileAccess.FileExists(rawFilePath))
             {
                 AssetSystemLogger.Warning($"PCK file not found : {physicalPath}");
                 return false;
             }
 
-            if (MountedGodotResourcePacks.Contains(physicalPath))
+            if (!replaceFiles && MountedGodotResourcePacks.Contains(physicalPath))
             {
                 AssetSystemLogger.Log($"Godot resource pack already mounted : {physicalPath}");
                 return true;
