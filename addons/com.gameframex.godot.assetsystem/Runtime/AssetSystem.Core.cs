@@ -436,26 +436,4 @@ namespace GameFrameX.AssetSystem
 
         #endregion
     }
-
-    [AssetSystemPreserve]
-    internal partial class AssetSystemGodotDriver : Node
-    {
-        /// <summary>
-        /// Godot帧驱动更新入口
-        /// </summary>
-        [AssetSystemPreserve]
-        public override void _Process(double delta)
-        {
-            AssetSystem.Tick();
-        }
-
-        /// <summary>
-        /// Godot退出树时处理资源系统收尾
-        /// </summary>
-        [AssetSystemPreserve]
-        public override void _ExitTree()
-        {
-            AssetSystem.OnApplicationQuit();
-        }
-    }
 }

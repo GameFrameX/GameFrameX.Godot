@@ -106,13 +106,17 @@ namespace GameFrameX.Asset.Runtime
             // 说明：替代 UNITY_WEBGL 条件编译，Web 平台运行时切换为 WebPlayMode。
             if (OS.HasFeature("web"))
             {
-                GamePlayMode = EPlayMode.WebPlayMode;
+                m_GamePlayMode = EPlayMode.WebPlayMode;
             }
 #endif
             ImplementationComponentType = Utility.Assembly.GetType(componentType);
             InterfaceComponentType = typeof(IAssetManager);
             base._Ready();
             _assetManager = GameFrameworkEntry.GetModule<IAssetManager>();
+            if (_assetManager != null)
+            {
+                _assetManager.SetPlayMode(m_GamePlayMode);
+            }
 
             // 说明：镜像 Unity 侧 Start 生命周期，初始化推迟到节点进入场景树后执行。
             CallDeferred(nameof(InitializeInternal));

@@ -42,6 +42,11 @@ namespace GameFrameX.Procedure.Runtime
     public interface IProcedureManager
     {
         /// <summary>
+        /// 获取流程管理器是否已完成初始化。
+        /// </summary>
+        bool IsInitialized { get; }
+
+        /// <summary>
         /// 获取当前流程。
         /// </summary>
         ProcedureBase CurrentProcedure { get; }
