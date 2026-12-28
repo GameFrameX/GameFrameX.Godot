@@ -42,7 +42,7 @@ namespace GameFrameX.UI.Runtime
     /// <summary>
     /// 界面组件。
     /// </summary>
-    [GameFrameXAutoComponent(1400)]
+    [GameFrameXAutoComponent(1400, typeof(BaseComponent), typeof(EventComponent), typeof(ObjectPoolComponent), typeof(AssetComponent))]
     public partial class UIComponent : GameFrameworkComponent
     {
         private const int DefaultPriority = 0;
@@ -252,10 +252,19 @@ namespace GameFrameX.UI.Runtime
             {
                 // 代码动态创建（LauncherAuto 场景）无场景序列化值，空值兜底默认实现，避免注册 Guard 中断
                 componentType = typeof(BaseUIManager).FullName;
+                ImplementationComponentType = typeof(BaseUIManager);
             }
-            ImplementationComponentType = Utility.Assembly.GetType(componentType);
+            else
+            {
+                ImplementationComponentType = ResolveTypeFast(componentType);
+            }
             InterfaceComponentType = typeof(IUIManager);
             base._Ready();
+            if (!IsRuntimeComponentReady)
+            {
+                return;
+            }
+
             // 模块级 Options 一次性消费：默认值即开箱值，游戏在启动前经 GameFrameXOptions.Configure 注入差异值
             if (GameFrameXOptions.TryGet<UIOptions>(out var uiOptions))
             {
@@ -313,6 +322,15 @@ namespace GameFrameX.UI.Runtime
             InitializeUIManager();
         }
 
+        /// <summary>
+        /// 确保 UI 运行时已完成同步初始化（依赖已就绪时零帧延迟立即完成）。
+        /// </summary>
+        /// <returns>是否已完成初始化。</returns>
+        public bool EnsureInitialized()
+        {
+            return EnsureRuntimeInitialized();
+        }
+
         private bool EnsureRuntimeInitialized()
         {
             if (IsInitialized)
@@ -328,6 +346,36 @@ namespace GameFrameX.UI.Runtime
         /// 解析界面管理器实现类型名称。
         /// </summary>
         /// <returns>可用的界面管理器实现类型名称。</returns>
+        private static Type ResolveTypeFast(string typeName)
+        {
+            if (string.IsNullOrEmpty(typeName))
+            {
+                return null;
+            }
+
+            if (string.Equals(typeName, typeof(DefaultUIFormHelper).FullName, StringComparison.Ordinal))
+            {
+                return typeof(DefaultUIFormHelper);
+            }
+
+            if (string.Equals(typeName, typeof(DefaultUIGroupHelper).FullName, StringComparison.Ordinal))
+            {
+                return typeof(DefaultUIGroupHelper);
+            }
+
+            if (string.Equals(typeName, typeof(BaseUIManager).FullName, StringComparison.Ordinal))
+            {
+                return typeof(BaseUIManager);
+            }
+
+            if (GameFrameXRuntimeScanner.TryResolvePreRegisteredType(typeName, out var preRegisteredType))
+            {
+                return preRegisteredType;
+            }
+
+            return Utility.Assembly.GetType(typeName);
+        }
+
         private string ResolveUIManagerComponentTypeName()
         {
             const string gdGuiUIManagerType = "GameFrameX.UI.GDGUI.Runtime.UIManager";
@@ -335,7 +383,7 @@ namespace GameFrameX.UI.Runtime
 
 #if ENABLE_UI_FAIRYGUI
             const string fairyGuiUIManagerType = "GameFrameX.UI.FairyGUI.Runtime.UIManager";
-            if (Utility.Assembly.GetType(fairyGuiUIManagerType) != null)
+            if (ResolveTypeFast(fairyGuiUIManagerType) != null)
             {
                 return fairyGuiUIManagerType;
             }
@@ -343,7 +391,7 @@ namespace GameFrameX.UI.Runtime
 
 #if ENABLE_UI_GDGUI
             // 显式选择 GDGUI 后端时强制使用 GDGUI 界面管理器，忽略场景中遗留的旧后端配置。
-            if (Utility.Assembly.GetType(gdGuiUIManagerType) != null)
+            if (ResolveTypeFast(gdGuiUIManagerType) != null)
             {
                 return gdGuiUIManagerType;
             }
@@ -354,7 +402,7 @@ namespace GameFrameX.UI.Runtime
                 return componentType;
             }
 
-            if (Utility.Assembly.GetType(gdGuiUIManagerType) != null)
+            if (ResolveTypeFast(gdGuiUIManagerType) != null)
             {
                 return gdGuiUIManagerType;
             }
@@ -406,17 +454,45 @@ namespace GameFrameX.UI.Runtime
             m_UIManager.IsEnableUIShowAnimation = m_IsEnableUIShowAnimation;
             EnsureBackendHelperDefaults();
 
-            if (Utility.Assembly.GetType(m_UIGroupHelperTypeName) == null)
+            var groupHelperType = ResolveTypeFast(m_UIGroupHelperTypeName);
+            if (groupHelperType == null)
             {
-                m_UIGroupHelperTypeName = "GameFrameX.UI.Runtime.DefaultUIGroupHelper";
+                m_UIGroupHelperTypeName = typeof(DefaultUIGroupHelper).FullName;
+                groupHelperType = typeof(DefaultUIGroupHelper);
             }
 
-            if (Utility.Assembly.GetType(m_UIFormHelperTypeName) == null)
+            var formHelperType = ResolveTypeFast(m_UIFormHelperTypeName);
+            if (formHelperType == null)
             {
-                m_UIFormHelperTypeName = "GameFrameX.UI.Runtime.DefaultUIFormHelper";
+                m_UIFormHelperTypeName = typeof(DefaultUIFormHelper).FullName;
+                formHelperType = typeof(DefaultUIFormHelper);
             }
 
-            // Options 显式配置的工厂优先；未配置时按类型名称默认解析（等价 Unity UIHelperBackendFactory 的后端兜底）
+            if (m_UIFormHelperFactory == null && m_CustomUIFormHelper == null)
+            {
+                if (formHelperType == typeof(DefaultUIFormHelper))
+                {
+                    m_UIFormHelperFactory = static () => new DefaultUIFormHelper();
+                }
+                else if (GameFrameXRuntimeScanner.TryGetFastFactory(formHelperType, out var fastFormHelperFactory))
+                {
+                    m_UIFormHelperFactory = () => fastFormHelperFactory() as UIFormHelperBase;
+                }
+            }
+
+            if (m_UIGroupHelperFactory == null && m_CustomUIGroupHelper == null)
+            {
+                if (groupHelperType == typeof(DefaultUIGroupHelper))
+                {
+                    m_UIGroupHelperFactory = static () => new DefaultUIGroupHelper();
+                }
+                else if (GameFrameXRuntimeScanner.TryGetFastFactory(groupHelperType, out var fastGroupHelperFactory))
+                {
+                    m_UIGroupHelperFactory = () => fastGroupHelperFactory() as UIGroupHelperBase;
+                }
+            }
+
+            // Options 显式配置的工厂或预注册快速工厂优先；未配置时按类型名称默认解析（等价 Unity UIHelperBackendFactory 的后端兜底）
             UIFormHelperBase uiFormHelper = m_UIFormHelperFactory != null ? m_UIFormHelperFactory() : Helper.CreateHelper(m_UIFormHelperTypeName, m_CustomUIFormHelper);
             if (uiFormHelper == null)
             {
@@ -485,24 +561,102 @@ namespace GameFrameX.UI.Runtime
         /// <returns>UI 设计分辨率配置组件。</returns>
         private UIDesignResolutionComponent EnsureDesignResolutionComponent()
         {
-        if (m_DesignResolutionComponent != null && GodotObject.IsInstanceValid(m_DesignResolutionComponent))
-        {
-        return m_DesignResolutionComponent;
+            if (m_DesignResolutionComponent != null && GodotObject.IsInstanceValid(m_DesignResolutionComponent))
+            {
+                return m_DesignResolutionComponent;
+            }
+
+            var existingUnderSelf = FindChild(nameof(UIDesignResolutionComponent), true, false) as UIDesignResolutionComponent;
+            if (existingUnderSelf != null && IsDegenerateDesignResolution(existingUnderSelf))
+            {
+                existingUnderSelf.GetParent()?.RemoveChild(existingUnderSelf);
+                existingUnderSelf.QueueFree();
+                existingUnderSelf = null;
+            }
+
+            UIDesignResolutionComponent adopted = existingUnderSelf;
+            var removedConflicting = false;
+            var myViewport = IsInsideTree() ? GetViewport() : null;
+            var searchRoot = (Node)myViewport ?? GetTree()?.Root;
+            if (myViewport != null && searchRoot != null)
+            {
+                var sameViewportComponents = new List<UIDesignResolutionComponent>(2);
+                CollectDesignResolutionComponentsOnViewport(searchRoot, myViewport, sameViewportComponents);
+                for (var i = 0; i < sameViewportComponents.Count; i++)
+                {
+                    var candidate = sameViewportComponents[i];
+                    if (ReferenceEquals(candidate, adopted))
+                    {
+                        continue;
+                    }
+
+                    if (IsDegenerateDesignResolution(candidate) || adopted != null)
+                    {
+                        removedConflicting = true;
+                        candidate.GetParent()?.RemoveChild(candidate);
+                        candidate.QueueFree();
+                    }
+                    else
+                    {
+                        adopted = candidate;
+                    }
+                }
+            }
+
+            if (removedConflicting && myViewport is Window win && !Mathf.IsEqualApprox(win.ContentScaleFactor, 1f))
+            {
+                win.ContentScaleFactor = 1f;
+            }
+
+            if (adopted != null && GodotObject.IsInstanceValid(adopted))
+            {
+                m_DesignResolutionComponent = adopted;
+                return adopted;
+            }
+
+            var created = new UIDesignResolutionComponent
+            {
+                Name = nameof(UIDesignResolutionComponent),
+            };
+            AddChild(created);
+            m_DesignResolutionComponent = created;
+            return created;
         }
-        // ponytail: Unity 侧 FindSceneDesignResolutionComponent 会跨全部加载场景查找；
-        // Godot 单场景树下用递归子树查找替代，未找到时挂载到自身节点下。升级路径：
-        // 需要跨场景共享时由 autoload 持有全局实例，此处优先读取该实例。
-        var existing = FindChild(nameof(UIDesignResolutionComponent), true, false) as UIDesignResolutionComponent;
-        if (existing != null)
+
+        private static void CollectDesignResolutionComponentsOnViewport(
+            Node current,
+            Viewport targetViewport,
+            List<UIDesignResolutionComponent> results)
         {
-        m_DesignResolutionComponent = existing;
-        return existing;
+            if (current == null || !GodotObject.IsInstanceValid(current) || current.IsQueuedForDeletion())
+            {
+                return;
+            }
+
+            if (current is UIDesignResolutionComponent comp && comp.GetViewport() == targetViewport)
+            {
+                results.Add(comp);
+            }
+
+            var childCount = current.GetChildCount();
+            for (var i = 0; i < childCount; i++)
+            {
+                var child = current.GetChild(i);
+                if (child is Viewport && !ReferenceEquals(child, targetViewport))
+                {
+                    continue;
+                }
+
+                CollectDesignResolutionComponentsOnViewport(child, targetViewport, results);
+            }
         }
-        var created = new UIDesignResolutionComponent();
-        created.Name = nameof(UIDesignResolutionComponent);
-        AddChild(created);
-        m_DesignResolutionComponent = created;
-        return created;
+
+        private static bool IsDegenerateDesignResolution(UIDesignResolutionComponent comp)
+        {
+            return comp != null &&
+                   comp.ScaleMode == UIDesignResolutionComponent.UIScaleMode.ConstantPixelSize &&
+                   comp.ConstantScaleFactor <= 0.0101f &&
+                   comp.MatchWidthOrHeight <= 0.0001f;
         }
         private void InitializeUIRoots()
         {
@@ -513,9 +667,16 @@ namespace GameFrameX.UI.Runtime
             }
 
             var uiContainerRoot = ResolveUIContainerRoot(configuredRoot);
-            m_GDGUIRoot = FindOrCreateRoot(uiContainerRoot, GDGUIRootNodeName, LegacyGDGUIRootNodeName);
-            m_FairyGUIRoot = FindOrCreateRoot(uiContainerRoot, FairyGUIRootNodeName, LegacyFairyGUIRootNodeName);
-            EnsureFairyGuiDisplayRootAttached();
+            if (IsFairyGUIRuntime())
+            {
+                m_FairyGUIRoot = FindOrCreateRoot(uiContainerRoot, FairyGUIRootNodeName, LegacyFairyGUIRootNodeName);
+                EnsureFairyGuiDisplayRootAttached();
+            }
+            else
+            {
+                m_GDGUIRoot = FindOrCreateRoot(uiContainerRoot, GDGUIRootNodeName, LegacyGDGUIRootNodeName);
+                m_FairyGUIRoot = null;
+            }
         }
 
         /// <summary>

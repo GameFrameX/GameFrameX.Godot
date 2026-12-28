@@ -54,15 +54,23 @@ namespace GameFrameX.UI.Runtime
         /// </summary>
         private Queue<IUIForm> m_RecycleQueue = new Queue<IUIForm>();
 
+        protected const float DefaultInstanceAutoReleaseInterval = 120f;
+        protected const float DefaultInstanceExpireTime = 600f;
+        private const float LegacyComponentPoolDefaultSeconds = 60f;
+
         /// <summary>
         /// 界面实例对象池回收间隔秒数。
         /// </summary>
-        protected int m_RecycleInterval = 60;
+        protected int m_RecycleInterval = 600;
 
         /// <summary>
         /// 界面实例对象池回收时间。
         /// </summary>
         protected float m_RecycleTime = 0;
+
+        private bool m_PromoteUnconfiguredAutoReleaseInterval;
+        private bool m_PromoteUnconfiguredExpireTime;
+        private bool m_PromoteUnconfiguredRecycleInterval;
 
         protected int m_Serial;
 
@@ -86,7 +94,20 @@ namespace GameFrameX.UI.Runtime
         public float InstanceAutoReleaseInterval
         {
             get { return m_InstancePool.AutoReleaseInterval; }
-            set { m_InstancePool.AutoReleaseInterval = value; }
+            set
+            {
+                if (m_PromoteUnconfiguredAutoReleaseInterval)
+                {
+                    m_PromoteUnconfiguredAutoReleaseInterval = false;
+                    if (Math.Abs(value - LegacyComponentPoolDefaultSeconds) < 0.001f)
+                    {
+                        m_InstancePool.AutoReleaseInterval = DefaultInstanceAutoReleaseInterval;
+                        return;
+                    }
+                }
+
+                m_InstancePool.AutoReleaseInterval = value;
+            }
         }
 
         /// <summary>
@@ -95,7 +116,20 @@ namespace GameFrameX.UI.Runtime
         public int RecycleInterval
         {
             get { return m_RecycleInterval; }
-            set { m_RecycleInterval = value; }
+            set
+            {
+                if (m_PromoteUnconfiguredRecycleInterval)
+                {
+                    m_PromoteUnconfiguredRecycleInterval = false;
+                    if (value == (int)LegacyComponentPoolDefaultSeconds)
+                    {
+                        m_RecycleInterval = (int)DefaultInstanceExpireTime;
+                        return;
+                    }
+                }
+
+                m_RecycleInterval = value;
+            }
         }
 
         /// <summary>
@@ -124,7 +158,20 @@ namespace GameFrameX.UI.Runtime
         public float InstanceExpireTime
         {
             get { return m_InstancePool.ExpireTime; }
-            set { m_InstancePool.ExpireTime = value; }
+            set
+            {
+                if (m_PromoteUnconfiguredExpireTime)
+                {
+                    m_PromoteUnconfiguredExpireTime = false;
+                    if (Math.Abs(value - LegacyComponentPoolDefaultSeconds) < 0.001f)
+                    {
+                        m_InstancePool.ExpireTime = DefaultInstanceExpireTime;
+                        return;
+                    }
+                }
+
+                m_InstancePool.ExpireTime = value;
+            }
         }
 
 
@@ -211,6 +258,13 @@ namespace GameFrameX.UI.Runtime
 
             m_ObjectPoolManager = objectPoolManager;
             m_InstancePool = m_ObjectPoolManager.CreateMultiSpawnObjectPool<UIFormInstanceObject>("UI Instance Pool");
+            m_InstancePool.AutoReleaseInterval = DefaultInstanceAutoReleaseInterval;
+            m_InstancePool.ExpireTime = DefaultInstanceExpireTime;
+
+            bool hasExplicitUIOptions = GameFrameXOptions.TryGet<UIOptions>(out _);
+            m_PromoteUnconfiguredAutoReleaseInterval = !hasExplicitUIOptions;
+            m_PromoteUnconfiguredExpireTime = !hasExplicitUIOptions;
+            m_PromoteUnconfiguredRecycleInterval = !hasExplicitUIOptions;
         }
 
         /// <summary>
