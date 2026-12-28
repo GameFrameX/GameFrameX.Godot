@@ -10,12 +10,32 @@ using Godot;
 namespace GameFrameX.AssetSystem
 {
     [AssetSystemPreserve]
-    public sealed class GodotHttpTransport : IHttpTransport
+    public sealed class GodotHttpTransport : IProgressHttpTransport
     {
-        private static readonly System.Net.Http.HttpClient s_HttpClient = new System.Net.Http.HttpClient(new HttpClientHandler
+        private static readonly object s_HttpClientLock = new object();
+        private static System.Net.Http.HttpClient s_HttpClient;
+
+        private static System.Net.Http.HttpClient GetDesktopHttpClient()
         {
-            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-        });
+            var client = s_HttpClient;
+            if (client != null)
+            {
+                return client;
+            }
+
+            lock (s_HttpClientLock)
+            {
+                if (s_HttpClient == null)
+                {
+                    s_HttpClient = new System.Net.Http.HttpClient(new HttpClientHandler
+                    {
+                        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+                    });
+                }
+
+                return s_HttpClient;
+            }
+        }
 
         [AssetSystemPreserve]
         public async Task<HttpResponse> GetTextAsync(string requestURL, int timeout, bool appendTimeTicks, CancellationToken cancellationToken)
@@ -38,12 +58,12 @@ namespace GameFrameX.AssetSystem
 
                 if (OS.HasFeature("web"))
                 {
-                    return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: true, cancellationToken);
+                    return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: true, onProgress: null, cancellationToken);
                 }
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, BuildRequestURL(requestURL, appendTimeTicks));
                 using var linkedCts = CreateTimeoutToken(timeout, cancellationToken);
-                using var response = await s_HttpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, linkedCts.Token);
+                using var response = await GetDesktopHttpClient().SendAsync(request, HttpCompletionOption.ResponseContentRead, linkedCts.Token);
                 var body = await response.Content.ReadAsStringAsync(linkedCts.Token);
                 return new HttpResponse
                 {
@@ -63,6 +83,7 @@ namespace GameFrameX.AssetSystem
             }
             catch (Exception exception)
             {
+                GD.PrintErr($"[GodotHttpTransport] GetTextAsync failed url={requestURL}: {exception.GetType().Name}: {exception.Message}");
                 return new HttpResponse
                 {
                     Success = false,
@@ -72,7 +93,18 @@ namespace GameFrameX.AssetSystem
         }
 
         [AssetSystemPreserve]
-        public async Task<HttpResponse> GetDataAsync(string requestURL, int timeout, bool appendTimeTicks, CancellationToken cancellationToken)
+        public Task<HttpResponse> GetDataAsync(string requestURL, int timeout, bool appendTimeTicks, CancellationToken cancellationToken)
+        {
+            return GetDataWithProgressAsync(requestURL, timeout, appendTimeTicks, onProgress: null, cancellationToken);
+        }
+
+        [AssetSystemPreserve]
+        public async Task<HttpResponse> GetDataWithProgressAsync(
+            string requestURL,
+            int timeout,
+            bool appendTimeTicks,
+            Action<long, long> onProgress,
+            CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(requestURL))
             {
@@ -87,18 +119,53 @@ namespace GameFrameX.AssetSystem
             {
                 if (TryResolveLocalFilePath(requestURL, out var localFilePath))
                 {
-                    return await ReadLocalDataAsync(localFilePath, cancellationToken);
+                    var localResp = await ReadLocalDataAsync(localFilePath, cancellationToken);
+                    if (localResp.Success && localResp.Data != null)
+                    {
+                        onProgress?.Invoke(localResp.Data.Length, localResp.Data.Length);
+                    }
+
+                    return localResp;
                 }
 
                 if (OS.HasFeature("web"))
                 {
-                    return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: false, cancellationToken);
+                    return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: false, onProgress, cancellationToken);
                 }
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, BuildRequestURL(requestURL, appendTimeTicks));
                 using var linkedCts = CreateTimeoutToken(timeout, cancellationToken);
-                using var response = await s_HttpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, linkedCts.Token);
-                var data = await response.Content.ReadAsByteArrayAsync(linkedCts.Token);
+                var completionOption = onProgress != null
+                    ? HttpCompletionOption.ResponseHeadersRead
+                    : HttpCompletionOption.ResponseContentRead;
+                using var response = await GetDesktopHttpClient().SendAsync(request, completionOption, linkedCts.Token);
+
+                byte[] data;
+                if (onProgress != null && response.IsSuccessStatusCode)
+                {
+                    var totalBytes = response.Content.Headers.ContentLength ?? -1L;
+                    using var stream = await response.Content.ReadAsStreamAsync(linkedCts.Token);
+                    using var ms = totalBytes > 0 && totalBytes <= int.MaxValue
+                        ? new MemoryStream((int)totalBytes)
+                        : new MemoryStream();
+                    var buffer = new byte[65536];
+                    long downloaded = 0;
+                    int read;
+                    while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, linkedCts.Token)) > 0)
+                    {
+                        ms.Write(buffer, 0, read);
+                        downloaded += read;
+                        onProgress(downloaded, totalBytes);
+                    }
+
+                    data = ms.ToArray();
+                    onProgress(data.Length, totalBytes > 0 ? totalBytes : data.Length);
+                }
+                else
+                {
+                    data = await response.Content.ReadAsByteArrayAsync(linkedCts.Token);
+                }
+
                 return new HttpResponse
                 {
                     Success = response.IsSuccessStatusCode,
@@ -117,6 +184,7 @@ namespace GameFrameX.AssetSystem
             }
             catch (Exception exception)
             {
+                GD.PrintErr($"[GodotHttpTransport] GetDataAsync failed url={requestURL}: {exception.GetType().Name}: {exception.Message}");
                 return new HttpResponse
                 {
                     Success = false,
@@ -151,9 +219,27 @@ namespace GameFrameX.AssetSystem
                 return true;
             }
 
-            if (Uri.TryCreate(requestURL, UriKind.Absolute, out var uri) && uri.IsFile)
+            if (requestURL.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                requestURL.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
-                localFilePath = uri.LocalPath.Replace('\\', '/');
+                return false;
+            }
+
+            if (requestURL.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+            {
+                var path = requestURL.Substring("file://".Length);
+                if (path.StartsWith("localhost/", StringComparison.OrdinalIgnoreCase))
+                {
+                    path = path.Substring("localhost".Length);
+                }
+
+                // Windows file:///C:/... -> C:/...
+                if (path.Length >= 3 && path[0] == '/' && char.IsLetter(path[1]) && path[2] == ':')
+                {
+                    path = path.Substring(1);
+                }
+
+                localFilePath = path.Replace('\\', '/');
                 return true;
             }
 
@@ -208,7 +294,12 @@ namespace GameFrameX.AssetSystem
             };
         }
 
-        private static async Task<HttpResponse> SendGodotHttpRequestAsync(string url, int timeout, bool expectText, CancellationToken cancellationToken)
+        private static async Task<HttpResponse> SendGodotHttpRequestAsync(
+            string url,
+            int timeout,
+            bool expectText,
+            Action<long, long> onProgress,
+            CancellationToken cancellationToken)
         {
             var sceneTree = Engine.GetMainLoop() as SceneTree;
             if (sceneTree == null || sceneTree.Root == null)
@@ -248,6 +339,11 @@ namespace GameFrameX.AssetSystem
 
                 var ok = responseCode >= 200 && responseCode < 300;
                 var payload = body ?? Array.Empty<byte>();
+                if (ok && onProgress != null)
+                {
+                    onProgress(payload.Length, payload.Length);
+                }
+
                 tcs.TrySetResult(new HttpResponse
                 {
                     Success = ok,
@@ -284,6 +380,25 @@ namespace GameFrameX.AssetSystem
                         Success = false,
                         Error = $"HttpRequest.Request failed: {err}",
                     };
+                }
+
+                if (onProgress != null)
+                {
+                    long lastDownloaded = -1;
+                    long lastTotal = -1;
+                    while (!tcs.Task.IsCompleted && GodotObject.IsInstanceValid(httpRequest))
+                    {
+                        long downloaded = httpRequest.GetDownloadedBytes();
+                        long total = httpRequest.GetBodySize();
+                        if (downloaded != lastDownloaded || total != lastTotal)
+                        {
+                            lastDownloaded = downloaded;
+                            lastTotal = total;
+                            onProgress(downloaded, total);
+                        }
+
+                        await sceneTree.ToSignal(sceneTree, SceneTree.SignalName.ProcessFrame);
+                    }
                 }
 
                 return await tcs.Task;

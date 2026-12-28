@@ -39,7 +39,7 @@ namespace GameFrameX.Runtime
     [GameFrameXAutoComponent(-9000)]
     public sealed partial class ReferencePoolComponent : GameFrameworkComponent
     {
-        private ReferenceStrictCheckType m_EnableStrictCheck = ReferenceStrictCheckType.AlwaysEnable;
+        private ReferenceStrictCheckType m_EnableStrictCheck = ReferenceStrictCheckType.OnlyEnableWhenDevelopment;
 
         /// <summary>
         /// 获取或设置是否开启强制检查。
@@ -64,7 +64,7 @@ namespace GameFrameX.Runtime
         {
             IsAutoRegister = false;
             base._Ready();
-            // 模块级 Options 一次性消费：严格检查分档在启动阶段确定，默认值 AlwaysEnable 与原字段默认值同源
+            // 模块级 Options 一次性消费：严格检查分档在启动阶段确定，未配置时默认仅开发调试模式开启
             if (GameFrameXOptions.TryGet<ReferencePoolOptions>(out var referencePoolOptions))
             {
                 m_EnableStrictCheck = referencePoolOptions.EnableStrictCheck;
@@ -82,11 +82,11 @@ namespace GameFrameX.Runtime
                     break;
 
                 case ReferenceStrictCheckType.OnlyEnableWhenDevelopment:
-                    EnableStrictCheck = OS.IsDebugBuild();
+                    EnableStrictCheck = OS.IsDebugBuild() && !OS.HasFeature("web");
                     break;
 
                 case ReferenceStrictCheckType.OnlyEnableInEditor:
-                    EnableStrictCheck = OS.HasFeature("editor");
+                    EnableStrictCheck = Engine.IsEditorHint();
                     break;
 
                 default:

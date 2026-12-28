@@ -16,6 +16,26 @@ namespace GameFrameX.UI.GDGUI.Runtime
     {
         private readonly List<UIFormLoadingObject> m_LoadingUIForms = new List<UIFormLoadingObject>(64);
         private readonly List<UIFormLoadingObject> m_UIFormsRemoveList = new List<UIFormLoadingObject>(64);
+        private static readonly HashSet<string> s_MissingPackedSceneCache = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static int s_MissingPackedSceneCacheVersion = -1;
+
+        /// <summary>
+        /// 清空缺失 PackedScene 的负向查询缓存。
+        /// </summary>
+        internal static void ClearMissingPackedSceneCache()
+        {
+            s_MissingPackedSceneCache.Clear();
+            s_MissingPackedSceneCacheVersion = -1;
+        }
+
+        /// <summary>
+        /// 关闭并清理界面管理器。
+        /// </summary>
+        public override void Shutdown()
+        {
+            ClearMissingPackedSceneCache();
+            base.Shutdown();
+        }
 
         /// <summary>
         /// 异步打开界面。
@@ -93,15 +113,17 @@ namespace GameFrameX.UI.GDGUI.Runtime
             m_UIFormsBeingLoaded.Add(serialId, uiFormAssetName);
             var openUIFormInfo = OpenUIFormInfo.Create(serialId, assetPath, uiFormAssetName, uiFormType, pauseCoveredUIForm, userData, isFullScreen);
 
-            // 优先使用 Godot 的 PackedScene 直接加载，兼容 res:// 与绝对路径。
-            var packedScene = LoadPackedScene(assetPath);
+            bool canInstantiateCodeForm = uiFormType != null && typeof(GDGUI).IsAssignableFrom(uiFormType) && !uiFormType.IsAbstract;
+
+            // 优先使用 Godot 的 PackedScene 直接加载；已知 C# GDGUI 类型仅检查显式路径候选，跳过全局资源包盲搜。
+            var packedScene = LoadPackedScene(assetPath, allowPackageFallback: !canInstantiateCodeForm);
             if (packedScene != null)
             {
                 return Task.FromResult(LoadAssetSuccessCallback(assetPath, packedScene, 1f, openUIFormInfo));
             }
 
             // 纯代码驱动 GDGUI 界面兜底：无对应 .tscn 时直接按类型实例化。
-            if (typeof(GDGUI).IsAssignableFrom(uiFormType) && !uiFormType.IsAbstract)
+            if (canInstantiateCodeForm)
             {
                 try
                 {
@@ -275,10 +297,18 @@ namespace GameFrameX.UI.GDGUI.Runtime
         /// 解析并加载 PackedScene 资源。
         /// </summary>
         /// <param name="assetPath">界面资源路径。</param>
+        /// <param name="allowPackageFallback">显式路径未命中时是否允许按短文件名回退查询已挂载资源包。</param>
         /// <returns>PackedScene 实例。</returns>
-        private PackedScene LoadPackedScene(string assetPath)
+        private PackedScene LoadPackedScene(string assetPath, bool allowPackageFallback = true)
         {
             if (string.IsNullOrWhiteSpace(assetPath))
+            {
+                return null;
+            }
+
+            SyncMissingPackedSceneCacheVersion();
+            var normalizedCacheKey = assetPath.Replace('\\', '/').Trim();
+            if (s_MissingPackedSceneCache.Contains(normalizedCacheKey))
             {
                 return null;
             }
@@ -286,25 +316,46 @@ namespace GameFrameX.UI.GDGUI.Runtime
             foreach (var path in EnumeratePackedScenePathCandidates(assetPath))
             {
                 var normalizedPath = NormalizeToResourcePath(path);
-                if (normalizedPath == null || !ResourceLoader.Exists(normalizedPath, "PackedScene"))
+                if (normalizedPath == null)
                 {
                     continue;
                 }
 
-                var scene = ResourceLoader.Load<PackedScene>(normalizedPath);
-                return scene;
+                if (ResourceLoader.Exists(normalizedPath, "PackedScene"))
+                {
+                    return ResourceLoader.Load<PackedScene>(normalizedPath);
+                }
+
+                if (!normalizedPath.StartsWith("res://", StringComparison.OrdinalIgnoreCase) &&
+                    !normalizedPath.StartsWith("user://", StringComparison.OrdinalIgnoreCase) &&
+                    !Path.IsPathRooted(normalizedPath))
+                {
+                    var resCandidate = "res://" + normalizedPath.TrimStart('/');
+                    if (ResourceLoader.Exists(resCandidate, "PackedScene"))
+                    {
+                        return ResourceLoader.Load<PackedScene>(resCandidate);
+                    }
+                }
+            }
+
+            if (!allowPackageFallback)
+            {
+                s_MissingPackedSceneCache.Add(normalizedCacheKey);
+                return null;
             }
 
             // Fallback: match by resource name from mounted PCK/package manifest.
             // This keeps runtime package loading resilient when path mapping changes.
-            var sceneName = Path.GetFileName(assetPath.Replace('\\', '/'));
+            var sceneName = Path.GetFileName(normalizedCacheKey);
             if (string.IsNullOrWhiteSpace(sceneName))
             {
+                s_MissingPackedSceneCache.Add(normalizedCacheKey);
                 return null;
             }
 
             if (!global::GameFrameX.AssetSystem.AssetSystem.Initialized)
             {
+                s_MissingPackedSceneCache.Add(normalizedCacheKey);
                 return null;
             }
 
@@ -314,7 +365,18 @@ namespace GameFrameX.UI.GDGUI.Runtime
                 return sceneFromPackage;
             }
 
+            s_MissingPackedSceneCache.Add(normalizedCacheKey);
             return null;
+        }
+
+        private static void SyncMissingPackedSceneCacheVersion()
+        {
+            var currentPackVersion = global::GameFrameX.AssetSystem.AssetSystem.MountedGodotResourcePackVersion;
+            if (s_MissingPackedSceneCacheVersion != currentPackVersion)
+            {
+                s_MissingPackedSceneCache.Clear();
+                s_MissingPackedSceneCacheVersion = currentPackVersion;
+            }
         }
 
         private static IEnumerable<string> EnumeratePackedScenePathCandidates(string assetPath)

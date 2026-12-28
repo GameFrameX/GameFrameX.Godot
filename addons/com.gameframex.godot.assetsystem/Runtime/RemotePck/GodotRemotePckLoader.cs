@@ -61,6 +61,47 @@ namespace GameFrameX.AssetSystem
     }
 
     /// <summary>
+    /// 远程 PCK 加载阶段。
+    /// </summary>
+    [AssetSystemPreserve]
+    public enum RemotePckLoadStage
+    {
+        FetchingManifest,
+        CheckingCache,
+        Downloading,
+        Verifying,
+        Mounting,
+        Completed,
+    }
+
+    /// <summary>
+    /// 远程 PCK 加载进度快照。
+    /// </summary>
+    [AssetSystemPreserve]
+    public readonly struct RemotePckProgress
+    {
+        public RemotePckLoadStage Stage { get; }
+        public float Progress01 { get; }
+        public long DownloadedBytes { get; }
+        public long TotalBytes { get; }
+        public string StageLabel { get; }
+
+        public RemotePckProgress(
+            RemotePckLoadStage stage,
+            float progress01,
+            string stageLabel,
+            long downloadedBytes = 0,
+            long totalBytes = 0)
+        {
+            Stage = stage;
+            Progress01 = Math.Clamp(progress01, 0f, 1f);
+            StageLabel = stageLabel ?? string.Empty;
+            DownloadedBytes = Math.Max(0, downloadedBytes);
+            TotalBytes = Math.Max(0, totalBytes);
+        }
+    }
+
+    /// <summary>
     /// 远程 PCK 下载与挂载结果。
     /// </summary>
     [AssetSystemPreserve]
@@ -87,11 +128,22 @@ namespace GameFrameX.AssetSystem
 
         private readonly IHttpTransport _transport;
         private readonly Dictionary<string, string> _mountedPackPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RemotePckMountResult> _mountedPackResults = new Dictionary<string, RemotePckMountResult>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _cachedIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private bool _indexLoaded;
 
         public RemotePckManifest CurrentManifest { get; private set; }
         public string ManifestBaseUrl { get; private set; } = string.Empty;
+
+        /// <summary>
+        /// 可选外部持久化缓存预热钩子（例如小游戏端将本地磁盘中的 user/pcks/*.pck 按需异步读入 MEMFS user://pcks/）。
+        /// </summary>
+        public Func<string, Task<bool>> ExternalCacheStagerAsync { get; set; }
+
+        /// <summary>
+        /// 可选外部持久化缓存异步落盘钩子（例如小游戏端在新下载 PCK 写入 MEMFS 后立即异步落盘，避免 5 秒轮询同步刷盘卡顿）。
+        /// </summary>
+        public Func<string, Task> ExternalCachePersisterAsync { get; set; }
 
         public GodotRemotePckLoader(IHttpTransport transport = null)
         {
@@ -155,7 +207,19 @@ namespace GameFrameX.AssetSystem
         /// <summary>
         /// 确保指定 packId 的远程 PCK 已下载、通过 SHA-256 校验并挂载到 Godot ResourceLoader。
         /// </summary>
-        public async Task<RemotePckMountResult> EnsureMountedAsync(string packId, int timeoutSeconds = 60, CancellationToken cancellationToken = default)
+        public Task<RemotePckMountResult> EnsureMountedAsync(string packId, int timeoutSeconds = 60, CancellationToken cancellationToken = default)
+        {
+            return EnsureMountedAsync(packId, onProgress: null, timeoutSeconds, cancellationToken);
+        }
+
+        /// <summary>
+        /// 确保指定 packId 的远程 PCK 已下载、通过 SHA-256 校验并挂载到 Godot ResourceLoader（支持进度回调）。
+        /// </summary>
+        public async Task<RemotePckMountResult> EnsureMountedAsync(
+            string packId,
+            Action<RemotePckProgress> onProgress,
+            int timeoutSeconds = 60,
+            CancellationToken cancellationToken = default)
         {
             if (!TryGetEntry(packId, out var entry))
             {
@@ -167,13 +231,25 @@ namespace GameFrameX.AssetSystem
                 };
             }
 
-            return await EnsureMountedAsync(entry, timeoutSeconds, cancellationToken);
+            return await EnsureMountedAsync(entry, onProgress, timeoutSeconds, cancellationToken);
         }
 
         /// <summary>
         /// 确保指定条目的远程 PCK 已下载、通过 SHA-256 校验并挂载到 Godot ResourceLoader。
         /// </summary>
-        public async Task<RemotePckMountResult> EnsureMountedAsync(RemotePckEntry entry, int timeoutSeconds = 60, CancellationToken cancellationToken = default)
+        public Task<RemotePckMountResult> EnsureMountedAsync(RemotePckEntry entry, int timeoutSeconds = 60, CancellationToken cancellationToken = default)
+        {
+            return EnsureMountedAsync(entry, onProgress: null, timeoutSeconds, cancellationToken);
+        }
+
+        /// <summary>
+        /// 确保指定条目的远程 PCK 已下载、通过 SHA-256 校验并挂载到 Godot ResourceLoader（支持进度回调与会话级热命中）。
+        /// </summary>
+        public async Task<RemotePckMountResult> EnsureMountedAsync(
+            RemotePckEntry entry,
+            Action<RemotePckProgress> onProgress,
+            int timeoutSeconds = 60,
+            CancellationToken cancellationToken = default)
         {
             if (entry == null || string.IsNullOrWhiteSpace(entry.Id))
             {
@@ -184,24 +260,87 @@ namespace GameFrameX.AssetSystem
                 };
             }
 
+            var expectedSha = (entry.Sha256 ?? string.Empty).Trim().ToLowerInvariant();
+
+            // 0. 同会话已挂载直接热命中（零磁盘 I/O、零 SHA-256、零重复 LoadResourcePack）
+            if (_mountedPackResults.TryGetValue(entry.Id, out var alreadyMounted) &&
+                alreadyMounted != null &&
+                alreadyMounted.Success &&
+                (string.IsNullOrEmpty(expectedSha) || string.Equals(alreadyMounted.Sha256, expectedSha, StringComparison.OrdinalIgnoreCase)))
+            {
+                onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Completed, 1f, "资源包已就绪", alreadyMounted.Size, alreadyMounted.Size));
+                return CloneAsCacheHit(alreadyMounted);
+            }
+
             EnsureCacheDir();
+            if (!_indexLoaded && !Godot.FileAccess.FileExists(CacheIndexVirtual) && ExternalCacheStagerAsync != null)
+            {
+                try
+                {
+                    await ExternalCacheStagerAsync(CacheIndexVirtual);
+                }
+                catch
+                {
+                }
+            }
+
             LoadCacheIndexOnce();
 
-            var expectedSha = (entry.Sha256 ?? string.Empty).Trim().ToLowerInvariant();
             var sha8 = expectedSha.Length >= 8 ? expectedSha.Substring(0, 8) : "00000000";
             var cacheVirtualPath = $"{CacheDirVirtual}/{entry.Id}.{sha8}.pck";
             var physicalPath = ProjectSettings.GlobalizePath(cacheVirtualPath);
 
-            // 1. 优先命中本地缓存并二次校验 SHA-256
+            if (!Godot.FileAccess.FileExists(cacheVirtualPath) && ExternalCacheStagerAsync != null)
+            {
+                onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.CheckingCache, 0.12f, "检查本地缓存..."));
+                try
+                {
+                    await ExternalCacheStagerAsync(cacheVirtualPath);
+                }
+                catch (Exception stageEx)
+                {
+                    AssetSystemLogger.Warning($"[RemotePck] External cache stage failed for '{cacheVirtualPath}': {stageEx.Message}");
+                }
+            }
+
+            // 1. 优先命中本地缓存（优先索引+体积快速校验，否则用 Godot 原生 C++ SHA-256 校验，避免托管堆大数组分配与解释器哈希卡顿）
             if (Godot.FileAccess.FileExists(cacheVirtualPath))
             {
-                var cachedBytes = ReadVirtualFileBytes(cacheVirtualPath);
-                if (cachedBytes != null && cachedBytes.Length > 0 && VerifyHash(cachedBytes, expectedSha))
+                onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.CheckingCache, 0.25f, "读取本地缓存..."));
+                var fileLen = GetVirtualFileLength(cacheVirtualPath);
+                var sizeMatches = fileLen > 0 && (entry.Size <= 0 || fileLen == entry.Size);
+                var trustedByIndex = sizeMatches &&
+                                     _cachedIndex.TryGetValue(entry.Id, out var indexedPath) &&
+                                     string.Equals(indexedPath, cacheVirtualPath, StringComparison.OrdinalIgnoreCase);
+
+                var cacheValid = trustedByIndex;
+                if (!cacheValid && sizeMatches)
                 {
+                    var nativeSha = TryComputeNativeSha256(cacheVirtualPath);
+                    if (!string.IsNullOrEmpty(nativeSha))
+                    {
+                        cacheValid = string.IsNullOrEmpty(expectedSha) ||
+                                     string.Equals(nativeSha, expectedSha, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        var cachedBytes = ReadVirtualFileBytes(cacheVirtualPath);
+                        cacheValid = cachedBytes != null && cachedBytes.Length > 0 && VerifyHash(cachedBytes, expectedSha);
+                    }
+                }
+
+                if (cacheValid)
+                {
+                    onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Mounting, 0.78f, "挂载资源包...", fileLen, fileLen));
                     if (MountPack(entry.Id, cacheVirtualPath, physicalPath))
                     {
-                        AssetSystemLogger.Log($"[RemotePck] Cache hit & mounted: id={entry.Id}, size={cachedBytes.Length}, sha8={sha8}");
-                        return new RemotePckMountResult
+                        if (!trustedByIndex)
+                        {
+                            _cachedIndex[entry.Id] = cacheVirtualPath;
+                            SaveCacheIndex();
+                        }
+
+                        var hitResult = new RemotePckMountResult
                         {
                             Success = true,
                             FromCache = true,
@@ -209,8 +348,12 @@ namespace GameFrameX.AssetSystem
                             CacheVirtualPath = cacheVirtualPath,
                             PhysicalPath = physicalPath,
                             Sha256 = expectedSha,
-                            Size = cachedBytes.Length,
+                            Size = fileLen,
                         };
+                        _mountedPackResults[entry.Id] = hitResult;
+                        onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Completed, 1f, "资源包已就绪", fileLen, fileLen));
+                        AssetSystemLogger.Log($"[RemotePck] Cache hit & mounted: id={entry.Id}, size={fileLen}, sha8={sha8}");
+                        return hitResult;
                     }
                 }
                 else
@@ -220,9 +363,31 @@ namespace GameFrameX.AssetSystem
                 }
             }
 
-            // 2. 从远端下载二进制 PCK
+            // 2. 从远端下载二进制 PCK（支持实时字节进度回调）
             var downloadUrl = ResolvePackUrl(entry);
-            var response = await _transport.GetDataAsync(downloadUrl, timeoutSeconds, appendTimeTicks: false, cancellationToken);
+            onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Downloading, 0.15f, "下载资源包...", 0, entry.Size));
+
+            HttpResponse response;
+            if (onProgress != null && _transport is IProgressHttpTransport progressTransport)
+            {
+                response = await progressTransport.GetDataWithProgressAsync(
+                    downloadUrl,
+                    timeoutSeconds,
+                    appendTimeTicks: false,
+                    (downloaded, total) =>
+                    {
+                        var effectiveTotal = total > 0 ? total : entry.Size;
+                        var ratio = effectiveTotal > 0 ? Math.Clamp((float)downloaded / effectiveTotal, 0f, 1f) : 0f;
+                        var mapped = 0.15f + ratio * 0.65f;
+                        onProgress(new RemotePckProgress(RemotePckLoadStage.Downloading, mapped, "下载资源包...", downloaded, effectiveTotal));
+                    },
+                    cancellationToken);
+            }
+            else
+            {
+                response = await _transport.GetDataAsync(downloadUrl, timeoutSeconds, appendTimeTicks: false, cancellationToken);
+            }
+
             if (response == null || !response.Success || response.Data == null || response.Data.Length == 0)
             {
                 return new RemotePckMountResult
@@ -234,32 +399,19 @@ namespace GameFrameX.AssetSystem
             }
 
             var bytes = response.Data;
-            var actualSha = ComputeSha256Hex(bytes);
-            if (!string.IsNullOrEmpty(expectedSha) && !string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                return new RemotePckMountResult
-                {
-                    Success = false,
-                    PackId = entry.Id,
-                    Sha256 = actualSha,
-                    Size = bytes.Length,
-                    Error = $"SHA-256 mismatch for '{entry.Id}': expected={expectedSha}, actual={actualSha}",
-                };
-            }
-
             if (entry.Size > 0 && bytes.Length != entry.Size)
             {
                 return new RemotePckMountResult
                 {
                     Success = false,
                     PackId = entry.Id,
-                    Sha256 = actualSha,
                     Size = bytes.Length,
                     Error = $"Size mismatch for '{entry.Id}': expected={entry.Size}, actual={bytes.Length}",
                 };
             }
 
-            // 3. 写入临时文件再替换目标缓存路径，防止半截写盘污染缓存
+            // 3. 写入临时文件，再使用原生 C++ SHA-256 校验（比 LeanCLR 解释器托管哈希快 10-50 倍），校验通过后再原子替换
+            onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Verifying, 0.84f, "校验资源包...", bytes.Length, bytes.Length));
             var tempVirtualPath = $"{cacheVirtualPath}.tmp";
             if (!WriteVirtualFileBytes(tempVirtualPath, bytes))
             {
@@ -268,6 +420,25 @@ namespace GameFrameX.AssetSystem
                     Success = false,
                     PackId = entry.Id,
                     Error = $"Failed to write cache temp file: {tempVirtualPath}",
+                };
+            }
+
+            var actualSha = TryComputeNativeSha256(tempVirtualPath);
+            if (string.IsNullOrEmpty(actualSha))
+            {
+                actualSha = ComputeSha256Hex(bytes);
+            }
+
+            if (!string.IsNullOrEmpty(expectedSha) && !string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                DeleteVirtualFileQuietly(tempVirtualPath);
+                return new RemotePckMountResult
+                {
+                    Success = false,
+                    PackId = entry.Id,
+                    Sha256 = actualSha,
+                    Size = bytes.Length,
+                    Error = $"SHA-256 mismatch for '{entry.Id}': expected={expectedSha}, actual={actualSha}",
                 };
             }
 
@@ -287,8 +458,11 @@ namespace GameFrameX.AssetSystem
 
             _cachedIndex[entry.Id] = cacheVirtualPath;
             SaveCacheIndex();
+            TriggerExternalPersistQuietly(cacheVirtualPath);
+            TriggerExternalPersistQuietly(CacheIndexVirtual);
 
             // 4. 挂载到 Godot ResourceLoader
+            onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Mounting, 0.92f, "挂载资源包...", bytes.Length, bytes.Length));
             if (!MountPack(entry.Id, cacheVirtualPath, physicalPath))
             {
                 return new RemotePckMountResult
@@ -303,8 +477,7 @@ namespace GameFrameX.AssetSystem
                 };
             }
 
-            AssetSystemLogger.Log($"[RemotePck] Downloaded, verified & mounted: id={entry.Id}, size={bytes.Length}, sha8={sha8}");
-            return new RemotePckMountResult
+            var downloadedResult = new RemotePckMountResult
             {
                 Success = true,
                 FromCache = false,
@@ -314,11 +487,72 @@ namespace GameFrameX.AssetSystem
                 Sha256 = actualSha,
                 Size = bytes.Length,
             };
+            _mountedPackResults[entry.Id] = downloadedResult;
+            onProgress?.Invoke(new RemotePckProgress(RemotePckLoadStage.Completed, 1f, "资源包已就绪", bytes.Length, bytes.Length));
+
+            AssetSystemLogger.Log($"[RemotePck] Downloaded, verified & mounted: id={entry.Id}, size={bytes.Length}, sha8={sha8}");
+            return downloadedResult;
         }
 
         public bool IsMounted(string packId)
         {
             return !string.IsNullOrWhiteSpace(packId) && _mountedPackPaths.ContainsKey(packId);
+        }
+
+        public bool TryGetMountedResult(string packId, out RemotePckMountResult result)
+        {
+            if (!string.IsNullOrWhiteSpace(packId) &&
+                _mountedPackResults.TryGetValue(packId, out var cached) &&
+                cached != null &&
+                cached.Success)
+            {
+                result = CloneAsCacheHit(cached);
+                return true;
+            }
+
+            result = null;
+            return false;
+        }
+
+        private static RemotePckMountResult CloneAsCacheHit(RemotePckMountResult src)
+        {
+            return new RemotePckMountResult
+            {
+                Success = true,
+                FromCache = true,
+                PackId = src.PackId,
+                CacheVirtualPath = src.CacheVirtualPath,
+                PhysicalPath = src.PhysicalPath,
+                Sha256 = src.Sha256,
+                Size = src.Size,
+            };
+        }
+
+        private void TriggerExternalPersistQuietly(string virtualPath)
+        {
+            var persister = ExternalCachePersisterAsync;
+            if (persister == null || string.IsNullOrWhiteSpace(virtualPath))
+            {
+                return;
+            }
+
+            _ = InvokeExternalPersisterSafeAsync(persister, virtualPath);
+        }
+
+        private static async Task InvokeExternalPersisterSafeAsync(Func<string, Task> persister, string virtualPath)
+        {
+            try
+            {
+                var task = persister(virtualPath);
+                if (task != null)
+                {
+                    await task;
+                }
+            }
+            catch (Exception ex)
+            {
+                AssetSystemLogger.Warning($"[RemotePck] External cache persist failed for '{virtualPath}': {ex.Message}");
+            }
         }
 
         private bool MountPack(string packId, string virtualPath, string physicalPath)
@@ -327,6 +561,10 @@ namespace GameFrameX.AssetSystem
             if (!mounted)
             {
                 mounted = ProjectSettings.LoadResourcePack(physicalPath, replaceFiles: true);
+                if (mounted)
+                {
+                    AssetSystem.InvalidateMountedGodotResourceIndex();
+                }
             }
 
             if (mounted)
@@ -387,6 +625,25 @@ namespace GameFrameX.AssetSystem
             if (!DirAccess.DirExistsAbsolute(physicalDir))
             {
                 DirAccess.MakeDirRecursiveAbsolute(physicalDir);
+            }
+        }
+
+        private static long GetVirtualFileLength(string virtualPath)
+        {
+            using var file = Godot.FileAccess.Open(virtualPath, Godot.FileAccess.ModeFlags.Read);
+            return file != null ? (long)file.GetLength() : -1L;
+        }
+
+        private static string TryComputeNativeSha256(string virtualPath)
+        {
+            try
+            {
+                var sha = Godot.FileAccess.GetSha256(virtualPath);
+                return string.IsNullOrWhiteSpace(sha) ? string.Empty : sha.Trim().ToLowerInvariant();
+            }
+            catch
+            {
+                return string.Empty;
             }
         }
 

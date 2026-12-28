@@ -135,16 +135,20 @@ namespace GameFrameX.Runtime
 
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             var scanResult = GameFrameXRuntimeScanner.Scan();
+            var scanMs = stopwatch.ElapsedMilliseconds;
             var overrideContext = GameFrameXRuntimeOverrideProvider.CollectOverrides();
             GameFrameXRuntimeManagerResolver.RegisterDescriptors(scanResult.ManagerDescriptors);
             GameFrameXRuntimeManagerResolver.RegisterOverrides(overrideContext.GetManagerOverrides());
 
             s_LastPlan = GameFrameXRuntimePlanner.CreatePlan(scanResult, overrideContext);
+            var planMs = stopwatch.ElapsedMilliseconds - scanMs;
             s_LastPlan.Diagnostics.Add(Utility.Text.Format(
-                "Scan result: {0} component(s), {1} manager implementation(s), {2} manager override(s).",
+                "Scan result: {0} component(s), {1} manager implementation(s), {2} manager override(s) (scanMs={3}, planMs={4}).",
                 scanResult.ComponentTypes.Count,
                 scanResult.ManagerDescriptors.Count,
-                overrideContext.GetManagerOverrides().Count));
+                overrideContext.GetManagerOverrides().Count,
+                scanMs,
+                planMs));
 
             var sceneTree = Engine.GetMainLoop() as SceneTree;
             if (sceneTree == null)
@@ -279,7 +283,7 @@ namespace GameFrameX.Runtime
             }
 
             var componentNodeName = GetComponentNodeName(descriptor.ComponentType);
-            var component = Activator.CreateInstance(descriptor.ComponentType) as GameFrameworkComponent;
+            var component = GameFrameXRuntimeScanner.CreateInstanceFast(descriptor.ComponentType) as GameFrameworkComponent;
             if (component == null)
             {
                 s_LastPlan.Diagnostics.Add(Utility.Text.Format(
@@ -336,20 +340,6 @@ namespace GameFrameX.Runtime
             }
 
             GD.Print(Utility.Text.Format("GameFrameX auto runtime started. Components: {0}.", s_LastPlan.Components.Count));
-            foreach (var component in s_LastPlan.Components)
-            {
-                GD.Print(Utility.Text.Format(
-                    "GameFrameX auto runtime enabled component: {0}, node: {1}/{2}, order: {3}.",
-                    component.ComponentType.FullName,
-                    HostName,
-                    GetComponentNodeName(component.ComponentType),
-                    component.Order));
-            }
-
-            foreach (var diagnostic in s_LastPlan.Diagnostics)
-            {
-                GD.Print(Utility.Text.Format("GameFrameX auto runtime: {0}", diagnostic));
-            }
         }
     }
 }

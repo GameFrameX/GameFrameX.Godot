@@ -194,7 +194,7 @@ namespace GameFrameX.Runtime
         /// <returns>要创建的游戏框架模块。</returns>
         private static GameFrameworkModule CreateModule(Type moduleType)
         {
-            var module = (GameFrameworkModule)Activator.CreateInstance(moduleType);
+            var module = (GameFrameworkModule)GameFrameXRuntimeScanner.CreateInstanceFast(moduleType);
             if (module == null)
             {
                 throw new GameFrameworkException(Utility.Text.Format("Can not create module '{0}'.", moduleType.FullName));
