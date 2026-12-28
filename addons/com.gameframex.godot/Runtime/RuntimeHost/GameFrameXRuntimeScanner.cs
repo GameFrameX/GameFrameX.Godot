@@ -32,6 +32,7 @@
 // ==========================================================================================
 
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 
 namespace GameFrameX.Runtime
@@ -41,43 +42,417 @@ namespace GameFrameX.Runtime
     /// </summary>
     public static class GameFrameXRuntimeScanner
     {
+        private static readonly object s_CacheLock = new object();
+        private static readonly HashSet<Assembly> s_ScannedAssemblies = new HashSet<Assembly>();
+        private static readonly Dictionary<Assembly, GameFrameXRuntimeScanResult> s_PerAssemblyCache = new Dictionary<Assembly, GameFrameXRuntimeScanResult>();
+        private static GameFrameXRuntimeScanResult s_CachedFullScanResult;
+        private static Type[] s_PreRegisteredTypesSeed;
+        private static Dictionary<Type, Func<object>> s_PreRegisteredFastFactories;
+        private static Dictionary<string, Type> s_PreRegisteredTypesByFullName;
+        private static bool s_UsePreRegisteredResult;
+
         /// <summary>
-        /// 执行全量运行时扫描。
+        /// 获取当前是否启用了静态预注册扫描结果（零 Assembly.GetTypes 反射开销）。
+        /// </summary>
+        public static bool HasPreRegisteredResult
+        {
+            get
+            {
+                lock (s_CacheLock)
+                {
+                    return s_UsePreRegisteredResult && s_CachedFullScanResult != null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 使用显式预注册的类型列表构建全量运行时扫描结果缓存（跳过 Assembly.GetTypes 全量反射扫描）。
+        /// </summary>
+        /// <param name="knownTypes">显式预注册的组件、Manager、OptionsContributor、OverrideProvider 具体类型集合。</param>
+        /// <returns>构建完成的扫描结果。</returns>
+        public static GameFrameXRuntimeScanResult UsePreRegisteredTypes(IEnumerable<Type> knownTypes)
+        {
+            return UsePreRegisteredTypes(knownTypes, null);
+        }
+
+        /// <summary>
+        /// 使用显式预注册的类型列表与零反射快速工厂字典构建全量运行时扫描结果缓存。
+        /// </summary>
+        /// <param name="knownTypes">显式预注册的组件、Manager、OptionsContributor、OverrideProvider 具体类型集合。</param>
+        /// <param name="fastFactories">可选的直接构造委托字典（优先于 Activator.CreateInstance，消除解释器反射实例化开销）。</param>
+        /// <returns>构建完成的扫描结果。</returns>
+        public static GameFrameXRuntimeScanResult UsePreRegisteredTypes(
+            IEnumerable<Type> knownTypes,
+            IReadOnlyDictionary<Type, Func<object>> fastFactories)
+        {
+            if (knownTypes == null)
+            {
+                throw new ArgumentNullException(nameof(knownTypes));
+            }
+
+            var deduplicated = new List<Type>(36);
+            var seen = new HashSet<Type>();
+            var typeByFullName = new Dictionary<string, Type>(48, StringComparer.Ordinal);
+            var result = new GameFrameXRuntimeScanResult();
+            foreach (var type in knownTypes)
+            {
+                if (type == null || !seen.Add(type))
+                {
+                    continue;
+                }
+
+                deduplicated.Add(type);
+                if (!string.IsNullOrEmpty(type.FullName))
+                {
+                    typeByFullName[type.FullName] = type;
+                }
+
+                ScanTypeInto(type, result);
+            }
+
+            Dictionary<Type, Func<object>> factorySnapshot = null;
+            if (fastFactories != null && fastFactories.Count > 0)
+            {
+                factorySnapshot = new Dictionary<Type, Func<object>>(fastFactories.Count);
+                foreach (var kv in fastFactories)
+                {
+                    if (kv.Key == null || kv.Value == null)
+                    {
+                        continue;
+                    }
+
+                    factorySnapshot[kv.Key] = kv.Value;
+                    if (!string.IsNullOrEmpty(kv.Key.FullName))
+                    {
+                        typeByFullName[kv.Key.FullName] = kv.Key;
+                    }
+                }
+            }
+
+            lock (s_CacheLock)
+            {
+                s_PreRegisteredTypesSeed = deduplicated.ToArray();
+                if (factorySnapshot != null)
+                {
+                    s_PreRegisteredFastFactories = factorySnapshot;
+                }
+                else if (s_PreRegisteredFastFactories != null)
+                {
+                    foreach (var kv in s_PreRegisteredFastFactories)
+                    {
+                        if (kv.Key != null && !string.IsNullOrEmpty(kv.Key.FullName))
+                        {
+                            typeByFullName[kv.Key.FullName] = kv.Key;
+                        }
+                    }
+                }
+
+                s_PreRegisteredTypesByFullName = typeByFullName;
+                s_CachedFullScanResult = result;
+                s_UsePreRegisteredResult = true;
+                return result;
+            }
+        }
+
+        /// <summary>
+        /// 尝试按完整类型名解析已预注册类型（O(1) 零程序集扫描）。
+        /// </summary>
+        public static bool TryResolvePreRegisteredType(string fullTypeName, out Type type)
+        {
+            var map = s_PreRegisteredTypesByFullName;
+            if (map != null && !string.IsNullOrEmpty(fullTypeName) && map.TryGetValue(fullTypeName, out type))
+            {
+                return true;
+            }
+
+            type = null;
+            return false;
+        }
+
+        /// <summary>
+        /// 检查给定类型是否已注册零反射快速工厂委托。
+        /// </summary>
+        public static bool TryGetFastFactory(Type type, out Func<object> factory)
+        {
+            var map = s_PreRegisteredFastFactories;
+            if (map != null && type != null && map.TryGetValue(type, out factory) && factory != null)
+            {
+                return true;
+            }
+
+            factory = null;
+            return false;
+        }
+
+        /// <summary>
+        /// 优先通过预注册快速工厂委托直接实例化，未命中时回退 Activator.CreateInstance。
+        /// </summary>
+        public static object CreateInstanceFast(Type type)
+        {
+            if (type == null)
+            {
+                return null;
+            }
+
+            var map = s_PreRegisteredFastFactories;
+            if (map != null && map.TryGetValue(type, out var factory) && factory != null)
+            {
+                return factory();
+            }
+
+            return Activator.CreateInstance(type);
+        }
+
+        /// <summary>
+        /// 若此前已注册静态类型种子但缓存曾被清空（如会话重置），无需全量反射即可恢复预注册扫描结果。
+        /// </summary>
+        /// <returns>是否已命中或恢复预注册扫描结果。</returns>
+        public static bool TryRestorePreRegisteredTypes()
+        {
+            Type[] seed;
+            Dictionary<Type, Func<object>> factories;
+            lock (s_CacheLock)
+            {
+                if (s_UsePreRegisteredResult && s_CachedFullScanResult != null)
+                {
+                    return true;
+                }
+
+                seed = s_PreRegisteredTypesSeed;
+                factories = s_PreRegisteredFastFactories;
+            }
+
+            if (seed == null || seed.Length == 0)
+            {
+                return false;
+            }
+
+            UsePreRegisteredTypes(seed, factories);
+            return true;
+        }
+
+        /// <summary>
+        /// 清空运行时扫描缓存（例如热重载或测试清理需要强制重新扫描时调用）。
+        /// </summary>
+        public static void ClearCache()
+        {
+            lock (s_CacheLock)
+            {
+                s_ScannedAssemblies.Clear();
+                s_PerAssemblyCache.Clear();
+                s_CachedFullScanResult = null;
+                s_UsePreRegisteredResult = false;
+            }
+        }
+
+        /// <summary>
+        /// 执行全量运行时扫描（当已启用静态预注册或无新增可扫描程序集加载时直接命中缓存）。
         /// </summary>
         /// <returns>扫描结果。</returns>
         public static GameFrameXRuntimeScanResult Scan()
         {
-            var result = new GameFrameXRuntimeScanResult();
-            foreach (var assembly in Utility.Assembly.GetAssemblies())
+            lock (s_CacheLock)
             {
-                ScanAssemblyInto(assembly, result);
+                if (s_UsePreRegisteredResult && s_CachedFullScanResult != null)
+                {
+                    return s_CachedFullScanResult;
+                }
             }
 
-            return result;
+            var assemblies = Utility.Assembly.GetAssemblies();
+            lock (s_CacheLock)
+            {
+                if (s_UsePreRegisteredResult && s_CachedFullScanResult != null)
+                {
+                    return s_CachedFullScanResult;
+                }
+
+                if (s_CachedFullScanResult != null && !HasUnscannedCandidateAssembly(assemblies))
+                {
+                    return s_CachedFullScanResult;
+                }
+
+                var result = new GameFrameXRuntimeScanResult();
+                s_ScannedAssemblies.Clear();
+                for (int i = 0; i < assemblies.Length; i++)
+                {
+                    var assembly = assemblies[i];
+                    if (assembly == null || ShouldSkipAssembly(assembly))
+                    {
+                        continue;
+                    }
+
+                    s_ScannedAssemblies.Add(assembly);
+                    var perAssembly = GetOrScanAssemblyNoLock(assembly);
+                    MergeScanResult(perAssembly, result);
+                }
+
+                s_CachedFullScanResult = result;
+                return result;
+            }
         }
 
         /// <summary>
-        /// 执行单个程序集的增量扫描：门与全量扫描一致（Editor / Tests 跳过），
+        /// 执行单个程序集的增量扫描：门与全量扫描一致（Editor / Tests / BCL / 引擎与工具链跳过），
         /// Manager 描述符收集口径与全量扫描共用同一条路径。
         /// </summary>
         /// <param name="assembly">要扫描的程序集。</param>
         /// <returns>扫描结果。</returns>
         public static GameFrameXRuntimeScanResult Scan(Assembly assembly)
         {
-            var result = new GameFrameXRuntimeScanResult();
-            ScanAssemblyInto(assembly, result);
-            return result;
+            if (assembly == null || ShouldSkipAssembly(assembly))
+            {
+                return new GameFrameXRuntimeScanResult();
+            }
+
+            lock (s_CacheLock)
+            {
+                return GetOrScanAssemblyNoLock(assembly);
+            }
         }
 
         /// <summary>
-        /// 判断程序集是否应被扫描门跳过（Editor / Tests），供增量注册与全量扫描共用同一口径。
+        /// 判断程序集是否应被扫描门跳过（Editor / Tests / BCL / 引擎绑定与测试工具链），供增量注册与全量扫描共用同一口径。
         /// </summary>
         /// <param name="assembly">要判断的程序集。</param>
         /// <returns>是否跳过。</returns>
+        private static volatile bool s_IsDynamicUnsupported;
+
+        internal static bool IsDynamicAssemblySafe(Assembly assembly)
+        {
+            if (assembly == null || s_IsDynamicUnsupported || OperatingSystem.IsBrowser())
+            {
+                return false;
+            }
+
+            try
+            {
+                return assembly.IsDynamic;
+            }
+            catch (Exception)
+            {
+                // LeanCLR / Wasm 解释器不支持 Reflection.Emit 动态程序集且未实现 RuntimeAssembly::GetIsDynamic。
+                s_IsDynamicUnsupported = true;
+                return false;
+            }
+        }
+
         internal static bool ShouldSkipAssembly(Assembly assembly)
         {
-            string name = assembly.GetName().Name;
-            return IsEditorAssemblyName(name) || IsTestAssemblyName(name);
+            if (assembly == null || IsDynamicAssemblySafe(assembly))
+            {
+                return true;
+            }
+
+            string name = ExtractSimpleAssemblyName(assembly);
+            if (string.IsNullOrEmpty(name))
+            {
+                return true;
+            }
+
+            return IsFrameworkOrToolingAssemblyName(name) || IsEditorAssemblyName(name) || IsTestAssemblyName(name);
+        }
+
+        private static bool HasUnscannedCandidateAssembly(Assembly[] assemblies)
+        {
+            if (assemblies == null)
+            {
+                return false;
+            }
+
+            int candidateCount = 0;
+            for (int i = 0; i < assemblies.Length; i++)
+            {
+                var assembly = assemblies[i];
+                if (assembly == null || ShouldSkipAssembly(assembly))
+                {
+                    continue;
+                }
+
+                candidateCount++;
+                if (!s_ScannedAssemblies.Contains(assembly))
+                {
+                    return true;
+                }
+            }
+
+            return candidateCount != s_ScannedAssemblies.Count;
+        }
+
+        private static GameFrameXRuntimeScanResult GetOrScanAssemblyNoLock(Assembly assembly)
+        {
+            if (s_PerAssemblyCache.TryGetValue(assembly, out var cached))
+            {
+                return cached;
+            }
+
+            var singleResult = new GameFrameXRuntimeScanResult();
+            ScanAssemblyInto(assembly, singleResult);
+            s_PerAssemblyCache[assembly] = singleResult;
+            return singleResult;
+        }
+
+        private static void MergeScanResult(GameFrameXRuntimeScanResult source, GameFrameXRuntimeScanResult target)
+        {
+            for (int i = 0; i < source.ComponentTypes.Count; i++)
+            {
+                target.ComponentTypes.Add(source.ComponentTypes[i]);
+            }
+
+            for (int i = 0; i < source.ManagerDescriptors.Count; i++)
+            {
+                target.ManagerDescriptors.Add(source.ManagerDescriptors[i]);
+            }
+
+            for (int i = 0; i < source.OptionsContributorTypes.Count; i++)
+            {
+                target.OptionsContributorTypes.Add(source.OptionsContributorTypes[i]);
+            }
+
+            for (int i = 0; i < source.OverrideProviderTypes.Count; i++)
+            {
+                target.OverrideProviderTypes.Add(source.OverrideProviderTypes[i]);
+            }
+
+            for (int i = 0; i < source.Errors.Count; i++)
+            {
+                target.Errors.Add(source.Errors[i]);
+            }
+        }
+
+        private static string ExtractSimpleAssemblyName(Assembly assembly)
+        {
+            string fullName = assembly.FullName;
+            if (!string.IsNullOrEmpty(fullName))
+            {
+                int commaIndex = fullName.IndexOf(',');
+                return commaIndex > 0 ? fullName.Substring(0, commaIndex).Trim() : fullName.Trim();
+            }
+
+            return assembly.GetName().Name;
+        }
+
+        private static bool IsFrameworkOrToolingAssemblyName(string name)
+        {
+            if (string.Equals(name, "System", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "mscorlib", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "netstandard", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "GodotSharp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "GodotSharpEditor", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "GodotPlugins", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return name.StartsWith("System.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("GodotPlugins.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("ICSharpCode.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("LeanClr.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("Mono.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("xunit.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("nunit.", StringComparison.OrdinalIgnoreCase) ||
+                   name.StartsWith("testhost", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void ScanAssemblyInto(Assembly assembly, GameFrameXRuntimeScanResult result)
@@ -90,33 +465,38 @@ namespace GameFrameX.Runtime
             var types = GetLoadableTypes(assembly, result);
             foreach (var type in types)
             {
-                if (type == null || !type.IsClass || type.IsAbstract || type.IsGenericTypeDefinition)
-                {
-                    continue;
-                }
+                ScanTypeInto(type, result);
+            }
+        }
 
-                if (typeof(GameFrameworkComponent).IsAssignableFrom(type))
-                {
-                    if (type.GetCustomAttributes(typeof(GameFrameXManualStartupAttribute), false).Length <= 0)
-                    {
-                        result.ComponentTypes.Add(type);
-                    }
-                }
+        private static void ScanTypeInto(Type type, GameFrameXRuntimeScanResult result)
+        {
+            if (type == null || !type.IsClass || type.IsAbstract || type.IsGenericTypeDefinition)
+            {
+                return;
+            }
 
-                if (typeof(IGameFrameworkModule).IsAssignableFrom(type))
+            if (typeof(GameFrameworkComponent).IsAssignableFrom(type))
+            {
+                if (type.GetCustomAttributes(typeof(GameFrameXManualStartupAttribute), false).Length <= 0)
                 {
-                    AddManagerDescriptors(result, type);
+                    result.ComponentTypes.Add(type);
                 }
+            }
 
-                if (typeof(IGameFrameXOptionsContributor).IsAssignableFrom(type))
-                {
-                    result.OptionsContributorTypes.Add(type);
-                }
+            if (typeof(IGameFrameworkModule).IsAssignableFrom(type))
+            {
+                AddManagerDescriptors(result, type);
+            }
 
-                if (typeof(IGameFrameXRuntimeOverrideProvider).IsAssignableFrom(type))
-                {
-                    result.OverrideProviderTypes.Add(type);
-                }
+            if (typeof(IGameFrameXOptionsContributor).IsAssignableFrom(type))
+            {
+                result.OptionsContributorTypes.Add(type);
+            }
+
+            if (typeof(IGameFrameXRuntimeOverrideProvider).IsAssignableFrom(type))
+            {
+                result.OverrideProviderTypes.Add(type);
             }
         }
 

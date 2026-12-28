@@ -115,8 +115,8 @@ namespace GameFrameX.Runtime
         internal static void RegisterAssembly(System.Reflection.Assembly assembly, bool announce)
         {
             // 动态程序集（如 Reflection.Emit）尚未定义完整类型即触发 AssemblyLoad，且会污染程序集粒度去重集；
-            // 使用 Assembly.IsDynamic 判定以避免直接依赖 System.Reflection.Emit.AssemblyBuilder。
-            if (assembly == null || assembly.IsDynamic)
+            // 使用 IsDynamicAssemblySafe 兼容不支持 RuntimeAssembly::GetIsDynamic 的 LeanCLR / Wasm 运行时。
+            if (assembly == null || GameFrameXRuntimeScanner.IsDynamicAssemblySafe(assembly))
             {
                 return;
             }

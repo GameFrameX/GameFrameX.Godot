@@ -56,7 +56,7 @@ namespace GameFrameX.Runtime
 
         [Export] private string m_JsonHelperTypeName = "GameFrameX.Runtime.SystemTextJsonHelper";
 
-        [Export(PropertyHint.Range, "30,120,1")] private int m_FrameRate = 30;
+        [Export(PropertyHint.Range, "30,120,1")] private int m_FrameRate = 60;
 
         [Export(PropertyHint.Range, "0.25,10,0.01")] private float m_GameSpeed = 1f;
 
@@ -180,7 +180,7 @@ namespace GameFrameX.Runtime
             //         "During this run, Game Framework will use editor resource files, which you should validate first.");
             // }
 
-            Engine.MaxFps = m_FrameRate;
+            Engine.MaxFps = OS.HasFeature("web") ? 0 : m_FrameRate;
             Engine.TimeScale = m_GameSpeed;
             // Application.runInBackground = m_RunInBackground; // TODO: No direct equivalent
             // Screen.sleepTimeout = m_NeverSleep ? SleepTimeout.NeverSleep : SleepTimeout.SystemSetting; // TODO: No direct equivalent

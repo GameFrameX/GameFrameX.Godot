@@ -78,6 +78,9 @@ namespace GameFrameX.Runtime
             GameFrameXRuntimeAssemblyLoadHook.Unsubscribe();
             GameFrameXRuntimeAssemblyLoadHook.EnsureSubscribed();
 
+            // 若应用层已静态预注册核心组件与 Manager 类型，会话启动时优先恢复零反射扫描结果。
+            GameFrameXRuntimeScanner.TryRestorePreRegisteredTypes();
+
             // 宣告接管必须早于主场景组件 _Ready：场景里手工摆放的 GFX 组件据此自我抑制并告警；
             // 同时应用 Options 贡献者——必须早于任何模块实例化。
             GameFrameXRuntimeHost.ClaimAutoInjection();
