@@ -54,6 +54,7 @@ namespace GameFrameX.Sound.Runtime
         private readonly List<int> m_SoundsBeingLoaded;
 
         private readonly HashSet<int> m_SoundsToReleaseOnLoad;
+        private readonly Dictionary<string, AudioStream> m_AudioStreamCache;
 
         private IAssetManager _assetManager;
         private ISoundHelper m_SoundHelper;
@@ -69,6 +70,7 @@ namespace GameFrameX.Sound.Runtime
             m_SoundGroups = new Dictionary<string, SoundGroup>(StringComparer.Ordinal);
             m_SoundsBeingLoaded = new List<int>();
             m_SoundsToReleaseOnLoad = new HashSet<int>();
+            m_AudioStreamCache = new Dictionary<string, AudioStream>(StringComparer.Ordinal);
             _assetManager = null;
             m_SoundHelper = null;
             m_Serial = 0;
@@ -120,6 +122,7 @@ namespace GameFrameX.Sound.Runtime
             m_SoundGroups.Clear();
             m_SoundsBeingLoaded.Clear();
             m_SoundsToReleaseOnLoad.Clear();
+            m_AudioStreamCache.Clear();
         }
 
         /// <summary>
@@ -494,16 +497,25 @@ namespace GameFrameX.Sound.Runtime
 
             m_SoundsBeingLoaded.Add(newSerialId);
 
-            // 直接 Godot 资源路径优先通过 ResourceLoader 加载（兼容基础 PCK 与动态挂载子包 PCK）。
-            if (!string.IsNullOrWhiteSpace(soundAssetName) &&
-                (soundAssetName.StartsWith("res://", StringComparison.OrdinalIgnoreCase) || soundAssetName.StartsWith("user://", StringComparison.OrdinalIgnoreCase)) &&
-                ResourceLoader.Exists(soundAssetName))
+            // 直接 Godot 资源路径优先命中内存强引用缓存，避免代理重置后 ResourceCache 引用计数归零触发同步重载解码。
+            if (!string.IsNullOrWhiteSpace(soundAssetName))
             {
-                var directStream = ResourceLoader.Load<AudioStream>(soundAssetName);
-                if (directStream != null)
+                if (m_AudioStreamCache.TryGetValue(soundAssetName, out var cachedStream) && GodotObject.IsInstanceValid(cachedStream))
                 {
-                    LoadAssetSuccessCallback(soundAssetName, directStream, 0L, PlaySoundInfo.Create(newSerialId, soundGroup, playSoundParams, userData));
+                    LoadAssetSuccessCallback(soundAssetName, cachedStream, 0L, PlaySoundInfo.Create(newSerialId, soundGroup, playSoundParams, userData));
                     return newSerialId;
+                }
+
+                if ((soundAssetName.StartsWith("res://", StringComparison.OrdinalIgnoreCase) || soundAssetName.StartsWith("user://", StringComparison.OrdinalIgnoreCase)) &&
+                    ResourceLoader.Exists(soundAssetName))
+                {
+                    var directStream = ResourceLoader.Load<AudioStream>(soundAssetName);
+                    if (directStream != null)
+                    {
+                        m_AudioStreamCache[soundAssetName] = directStream;
+                        LoadAssetSuccessCallback(soundAssetName, directStream, 0L, PlaySoundInfo.Create(newSerialId, soundGroup, playSoundParams, userData));
+                        return newSerialId;
+                    }
                 }
             }
 
@@ -526,6 +538,11 @@ namespace GameFrameX.Sound.Runtime
             }
 
             var assetObject = assetOperationHandle.GetAssetObject<AudioStream>();
+            if (assetObject != null && !string.IsNullOrWhiteSpace(soundAssetName))
+            {
+                m_AudioStreamCache[soundAssetName] = assetObject;
+            }
+
             LoadAssetSuccessCallback(soundAssetName, assetObject, assetOperationHandle.Duration, PlaySoundInfo.Create(newSerialId, soundGroup, playSoundParams, userData));
 
             return newSerialId;

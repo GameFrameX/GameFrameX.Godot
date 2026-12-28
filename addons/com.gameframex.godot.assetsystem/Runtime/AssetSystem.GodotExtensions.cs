@@ -14,6 +14,33 @@ namespace GameFrameX.AssetSystem
     {
         private static ResourcePackage _defaultPackage;
         private static readonly HashSet<string> MountedGodotResourcePacks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object MountedResourceIndexLock = new object();
+        private static readonly HashSet<string> ScannedSiblingPackExclusions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static Dictionary<string, string> _mountedResourcePathByName;
+        private static int _mountedResourcePackVersion;
+
+        /// <summary>
+        /// 获取当前已挂载 Godot 资源包版本号（每次新挂载 PCK 时递增）。
+        /// </summary>
+        [AssetSystemPreserve]
+        public static int MountedGodotResourcePackVersion
+        {
+            get { return _mountedResourcePackVersion; }
+        }
+
+        /// <summary>
+        /// 使已挂载 Godot 资源路径索引与兄弟资源包目录扫描缓存失效。
+        /// </summary>
+        [AssetSystemPreserve]
+        public static void InvalidateMountedGodotResourceIndex()
+        {
+            lock (MountedResourceIndexLock)
+            {
+                _mountedResourcePackVersion++;
+                _mountedResourcePathByName = null;
+                ScannedSiblingPackExclusions.Clear();
+            }
+        }
 
         /// <summary>
         /// 设置默认的资源包
@@ -293,7 +320,7 @@ namespace GameFrameX.AssetSystem
             }
 
             MountSiblingGodotResourcePacks(packageName);
-            var mountedPath = TryFindMountedGodotResourcePathByName(normalizedAssetName);
+            var mountedPath = TryFindMountedGodotResourcePathByName(normalizedAssetName, assetType);
             if (string.IsNullOrEmpty(mountedPath))
             {
                 return null;
@@ -577,6 +604,11 @@ namespace GameFrameX.AssetSystem
             }
 
             var mounted = ProjectSettings.LoadResourcePack(physicalPath, replaceFiles, offset);
+            if (mounted == false && !string.Equals(physicalPath, rawFilePath, StringComparison.Ordinal))
+            {
+                mounted = ProjectSettings.LoadResourcePack(rawFilePath, replaceFiles, offset);
+            }
+
             if (mounted == false)
             {
                 AssetSystemLogger.Warning($"Failed to mount Godot resource pack : {physicalPath}");
@@ -584,6 +616,7 @@ namespace GameFrameX.AssetSystem
             }
 
             MountedGodotResourcePacks.Add(physicalPath);
+            InvalidateMountedGodotResourceIndex();
             AssetSystemLogger.Log($"Mounted Godot resource pack : {physicalPath}");
             return true;
         }
@@ -591,82 +624,150 @@ namespace GameFrameX.AssetSystem
         [AssetSystemPreserve]
         private static void MountSiblingGodotResourcePacks(string exceptPackageName)
         {
+            var cacheKey = string.IsNullOrWhiteSpace(exceptPackageName) ? "<all>" : exceptPackageName.Trim();
+            lock (MountedResourceIndexLock)
+            {
+                if (ScannedSiblingPackExclusions.Contains(cacheKey))
+                {
+                    return;
+                }
+            }
+
             var packageFolder = ProjectSettings.GlobalizePath(GodotAssetPath.GetHotfixPackagesRootVirtual());
-            if (Directory.Exists(packageFolder) == false)
+            if (Directory.Exists(packageFolder))
             {
-                return;
-            }
-
-            var exceptPckFileName = string.IsNullOrWhiteSpace(exceptPackageName) ? string.Empty : $"{exceptPackageName}.pck";
-            var pckFiles = Directory.GetFiles(packageFolder, "*.pck", SearchOption.TopDirectoryOnly);
-            for (var i = 0; i < pckFiles.Length; i++)
-            {
-                var pckPath = pckFiles[i];
-                if (string.Equals(Path.GetFileName(pckPath), exceptPckFileName, StringComparison.OrdinalIgnoreCase))
+                var exceptPckFileName = string.IsNullOrWhiteSpace(exceptPackageName) ? string.Empty : $"{exceptPackageName}.pck";
+                var pckFiles = Directory.GetFiles(packageFolder, "*.pck", SearchOption.TopDirectoryOnly);
+                for (var i = 0; i < pckFiles.Length; i++)
                 {
-                    continue;
-                }
-
-                MountGodotResourcePack(pckPath, false, 0);
-            }
-        }
-
-        [AssetSystemPreserve]
-        private static string TryFindMountedGodotResourcePathByName(string normalizedAssetName)
-        {
-            var pending = new Stack<string>();
-            pending.Push("res://");
-
-            while (pending.Count > 0)
-            {
-                var directoryPath = pending.Pop();
-                using var directory = DirAccess.Open(directoryPath);
-                if (directory == null)
-                {
-                    continue;
-                }
-
-                directory.ListDirBegin();
-                while (true)
-                {
-                    var entryName = directory.GetNext();
-                    if (string.IsNullOrEmpty(entryName))
-                    {
-                        break;
-                    }
-
-                    if (entryName == "." || entryName == ".." || entryName.StartsWith('.'))
+                    var pckPath = pckFiles[i];
+                    if (string.Equals(Path.GetFileName(pckPath), exceptPckFileName, StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }
 
-                    var entryPath = CombineGodotResourcePath(directoryPath, entryName);
-                    if (directory.CurrentIsDir())
-                    {
-                        pending.Push(entryPath);
-                        continue;
-                    }
-
-                    if (IsLooseAssetNameMatch(entryName, normalizedAssetName))
-                    {
-                        return entryPath;
-                    }
+                    MountGodotResourcePack(pckPath, false, 0);
                 }
             }
 
-            return string.Empty;
+            lock (MountedResourceIndexLock)
+            {
+                ScannedSiblingPackExclusions.Add(cacheKey);
+            }
         }
 
         [AssetSystemPreserve]
-        private static bool IsLooseAssetNameMatch(string fileName, string normalizedAssetName)
+        private static string TryFindMountedGodotResourcePathByName(string normalizedAssetName, Type assetType = null)
         {
-            var normalizedFileName = NormalizeLooseAssetName(fileName);
-            if (normalizedFileName == normalizedAssetName)
+            if (string.IsNullOrEmpty(normalizedAssetName))
             {
-                return true;
+                return string.Empty;
             }
 
-            return string.Equals(Path.GetFileNameWithoutExtension(normalizedFileName), normalizedAssetName, StringComparison.Ordinal);
+            var index = GetOrBuildMountedGodotResourceIndex();
+            if (assetType != null && typeof(PackedScene).IsAssignableFrom(assetType) && !Path.HasExtension(normalizedAssetName))
+            {
+                if (index.TryGetValue(normalizedAssetName + ".tscn", out var tscnPath))
+                {
+                    return tscnPath;
+                }
+
+                if (index.TryGetValue(normalizedAssetName + ".scn", out var scnPath))
+                {
+                    return scnPath;
+                }
+            }
+
+            return index.TryGetValue(normalizedAssetName, out var matchedPath) ? matchedPath : string.Empty;
+        }
+
+        [AssetSystemPreserve]
+        private static Dictionary<string, string> GetOrBuildMountedGodotResourceIndex()
+        {
+            lock (MountedResourceIndexLock)
+            {
+                if (_mountedResourcePathByName != null)
+                {
+                    return _mountedResourcePathByName;
+                }
+
+                var index = new Dictionary<string, string>(256, StringComparer.Ordinal);
+                var pending = new Stack<string>();
+                pending.Push("res://");
+
+                while (pending.Count > 0)
+                {
+                    var directoryPath = pending.Pop();
+                    using var directory = DirAccess.Open(directoryPath);
+                    if (directory == null)
+                    {
+                        continue;
+                    }
+
+                    directory.ListDirBegin();
+                    while (true)
+                    {
+                        var entryName = directory.GetNext();
+                        if (string.IsNullOrEmpty(entryName))
+                        {
+                            break;
+                        }
+
+                        if (entryName == "." || entryName == ".." || entryName.StartsWith('.'))
+                        {
+                            continue;
+                        }
+
+                        var entryPath = CombineGodotResourcePath(directoryPath, entryName);
+                        if (directory.CurrentIsDir())
+                        {
+                            pending.Push(entryPath);
+                            continue;
+                        }
+
+                        var logicalName = entryName;
+                        var logicalPath = entryPath;
+                        if (logicalName.EndsWith(".remap", StringComparison.OrdinalIgnoreCase))
+                        {
+                            logicalName = logicalName.Substring(0, logicalName.Length - ".remap".Length);
+                            logicalPath = logicalPath.Substring(0, logicalPath.Length - ".remap".Length);
+                        }
+
+                        if (ShouldIgnoreMountedIndexFile(logicalName))
+                        {
+                            continue;
+                        }
+
+                        var normalizedFileName = NormalizeLooseAssetName(logicalName);
+                        if (string.IsNullOrEmpty(normalizedFileName))
+                        {
+                            continue;
+                        }
+
+                        if (!index.ContainsKey(normalizedFileName))
+                        {
+                            index[normalizedFileName] = logicalPath;
+                        }
+
+                        var stem = Path.GetFileNameWithoutExtension(normalizedFileName);
+                        if (!string.IsNullOrEmpty(stem) && !index.ContainsKey(stem))
+                        {
+                            index[stem] = logicalPath;
+                        }
+                    }
+                }
+
+                _mountedResourcePathByName = index;
+                return index;
+            }
+        }
+
+        [AssetSystemPreserve]
+        private static bool ShouldIgnoreMountedIndexFile(string fileName)
+        {
+            return fileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
+                   fileName.EndsWith(".uid", StringComparison.OrdinalIgnoreCase) ||
+                   fileName.EndsWith(".import", StringComparison.OrdinalIgnoreCase);
         }
 
         [AssetSystemPreserve]

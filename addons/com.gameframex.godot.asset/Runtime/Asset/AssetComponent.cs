@@ -21,6 +21,7 @@ namespace GameFrameX.Asset.Runtime
         private EPlayMode m_GamePlayMode = EPlayMode.EditorSimulateMode;
 
         private IAssetManager _assetManager = null;
+        private bool _isRuntimeInitialized = false;
 
         /// <summary>
         /// 获取或设置运行模式。
@@ -112,18 +113,45 @@ namespace GameFrameX.Asset.Runtime
             ImplementationComponentType = Utility.Assembly.GetType(componentType);
             InterfaceComponentType = typeof(IAssetManager);
             base._Ready();
+            if (!IsRuntimeComponentReady)
+            {
+                return;
+            }
+
             _assetManager = GameFrameworkEntry.GetModule<IAssetManager>();
             if (_assetManager != null)
             {
                 _assetManager.SetPlayMode(m_GamePlayMode);
+                if (IsInsideTree() && Engine.GetMainLoop() is SceneTree)
+                {
+                    InitializeInternal();
+                    return;
+                }
             }
 
-            // 说明：镜像 Unity 侧 Start 生命周期，初始化推迟到节点进入场景树后执行。
+            // 兜底：若依赖或场景树尚未就绪，退回下一空闲帧完成初始化。
             CallDeferred(nameof(InitializeInternal));
         }
 
         private void InitializeInternal()
         {
+            if (_assetManager == null)
+            {
+                _assetManager = GameFrameworkEntry.GetModule<IAssetManager>();
+                if (_assetManager == null)
+                {
+                    return;
+                }
+
+                _assetManager.SetPlayMode(m_GamePlayMode);
+            }
+
+            if (_isRuntimeInitialized && GameFrameX.AssetSystem.AssetSystem.Initialized)
+            {
+                return;
+            }
+
+            _isRuntimeInitialized = true;
             _assetManager.Initialize();
         }
 
