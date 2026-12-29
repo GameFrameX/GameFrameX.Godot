@@ -56,7 +56,7 @@ namespace GameFrameX.AssetSystem
                     return await ReadLocalTextAsync(localFilePath, cancellationToken);
                 }
 
-                if (OS.HasFeature("web"))
+                if (OS.HasFeature("web") || OS.HasFeature("android") || OS.HasFeature("ios"))
                 {
                     return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: true, onProgress: null, cancellationToken);
                 }
@@ -128,7 +128,7 @@ namespace GameFrameX.AssetSystem
                     return localResp;
                 }
 
-                if (OS.HasFeature("web"))
+                if (OS.HasFeature("web") || OS.HasFeature("android") || OS.HasFeature("ios"))
                 {
                     return await SendGodotHttpRequestAsync(BuildRequestURL(requestURL, appendTimeTicks), timeout, expectText: false, onProgress, cancellationToken);
                 }
