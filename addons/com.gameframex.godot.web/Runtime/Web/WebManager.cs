@@ -208,7 +208,7 @@ namespace GameFrameX.Web.Runtime
 
             try
             {
-                if (OS.HasFeature("web"))
+                if (OS.HasFeature("web") || OS.HasFeature("android") || OS.HasFeature("ios"))
                 {
                     var bodyBytes = await SendGodotWebRequestAsync(webJsonData);
                     string content = Encoding.UTF8.GetString(bodyBytes);
@@ -291,7 +291,7 @@ namespace GameFrameX.Web.Runtime
 
             try
             {
-                if (OS.HasFeature("web"))
+                if (OS.HasFeature("web") || OS.HasFeature("android") || OS.HasFeature("ios"))
                 {
                     var resultData = await SendGodotWebRequestAsync(webJsonData);
                     webJsonData.UniTaskCompletionBytesSource.SetResult(new WebBufferResult(webJsonData.UserData, resultData));
